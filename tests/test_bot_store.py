@@ -87,7 +87,6 @@ def test_regular_bot_messages_and_other_owner_never_enter_store(store):
         [connection(owner=222), message(), message(3, kind="message"), message(4, kind="edited_message")]
     )
     assert store.get_active_connection() is None
-    assert store.get_connection(CONNECTION) is None
     assert store.next_update_offset() == 5
     store.ingest_updates([connection(5), message(6, connection_id="wrong"), message(7, kind="message")])
     assert store.get_message(CONNECTION, CHAT, 77889900) is None
@@ -105,10 +104,22 @@ def test_connection_update_disable_and_replacement_clear_cache(store):
     assert store.get_message(CONNECTION, CHAT, 77889900) is None
 
 
-def test_failed_batch_rolls_back_records_and_offset(store):
+def test_malformed_update_is_skipped_and_clears_cache_instead_of_wedging(store):
     store.ingest_updates([connection()])
     bad = message(3)
     bad["business_message"]["message_id"] = "bad-id"
+    store.ingest_updates([message(), bad])
+    # The batch still commits with its cursor, but a skipped update might have been a deletion.
+    assert store.next_update_offset() == 4
+    assert store.get_message(CONNECTION, CHAT, 77889900) is None
+    store.ingest_updates([message(4)])
+    assert store.get_message(CONNECTION, CHAT, 77889900) is not None
+
+
+def test_invalid_update_id_still_rolls_back_the_batch(store):
+    store.ingest_updates([connection()])
+    bad = message(3)
+    bad["update_id"] = "bad"
     with pytest.raises(BotStoreError):
         store.ingest_updates([message(), bad])
     assert store.next_update_offset() == 2
@@ -174,7 +185,25 @@ def test_owner_change_requires_new_cache(store):
     other_owner = BotUpdateStore(store._path, KEY, OWNER + 1)
     with pytest.raises(BotStoreError, match="another owner"):
         other_owner.initialize()
-    other_owner.close()
+    # A failed check leaves the store closed, so retrying repeats the check instead of skipping it.
+    assert other_owner._connection is None
+    with pytest.raises(BotStoreError, match="another owner"):
+        other_owner.initialize()
+
+
+def test_poll_gap_clears_messages_only_after_a_day(tmp_path):
+    now = [1_000_000.0]
+    store = BotUpdateStore(tmp_path / "cache", KEY, OWNER, clock=lambda: now[0])
+    store.initialize()
+    store.ingest_updates([connection(), message()])
+    store.record_poll_success()
+    now[0] += 86400 + 29  # A day minus the in-flight long poll is not yet a gap.
+    assert store.clear_if_poll_gap(slack=30) is False
+    assert store.get_message(CONNECTION, CHAT, 77889900) is not None
+    now[0] += 1
+    assert store.clear_if_poll_gap(slack=30) is True
+    assert store.get_message(CONNECTION, CHAT, 77889900) is None
+    store.close()
 
 
 @pytest.mark.parametrize("key", ["not-base64", base64.b64encode(b"short").decode()])

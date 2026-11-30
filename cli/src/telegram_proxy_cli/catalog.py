@@ -112,17 +112,9 @@ def validate_contract(operation: Operation) -> None:
         names.add(name)
         if parameter.get("in") not in {"path", "query"}:
             raise CliError(f"Unsupported parameter location in {operation.id}: {name}.")
-        definition = object_value(parameter.get("schema", {}), "parameter schema")
-        alternatives = definition.get("anyOf")
-        if isinstance(alternatives, list):
-            non_null = [
-                object_value(item, "parameter alternative")
-                for item in alternatives
-                if isinstance(item, dict) and item.get("type") != "null"
-            ]
-            if len(non_null) != 1:
-                raise CliError(f"Unsupported parameter union in {operation.id}: {name}.")
-            definition = non_null[0]
+        definition = parameter_schema(parameter)
+        if definition is None:
+            raise CliError(f"Unsupported parameter union in {operation.id}: {name}.")
         if definition.get("type") not in {"string", "integer", "number", "boolean"}:
             raise CliError(f"Unsupported parameter schema in {operation.id}: {name}.")
         if "$ref" in definition or "oneOf" in definition or "allOf" in definition:
@@ -135,18 +127,26 @@ def validate_contract(operation: Operation) -> None:
             raise CliError(f"Only JSON request bodies are supported: {operation.id}.")
 
 
+def parameter_schema(parameter: JsonObject) -> JsonObject | None:
+    """Return the effective schema, unwrapping OpenAPI 3.1 optional unions (`anyOf: [X, {type: null}]`).
+
+    None means a union with other than exactly one non-null alternative.
+    """
+    definition = object_value(parameter.get("schema", {}), "parameter schema")
+    alternatives = definition.get("anyOf")
+    if not isinstance(alternatives, list):
+        return definition
+    non_null = [
+        object_value(item, "parameter alternative")
+        for item in alternatives
+        if isinstance(item, dict) and item.get("type") != "null"
+    ]
+    return non_null[0] if len(non_null) == 1 else None
+
+
 def parameter_type(parameter: JsonObject) -> str:
-    schema = object_value(parameter.get("schema", {}), "parameter schema")
-    kind = schema.get("type")
-    if isinstance(kind, str):
-        return kind
-    alternatives = schema.get("anyOf", [])
-    if isinstance(alternatives, list):
-        for alternative in alternatives:
-            candidate = object_value(alternative, "parameter alternative").get("type")
-            if isinstance(candidate, str) and candidate != "null":
-                return candidate
-    return "string"
+    kind = (parameter_schema(parameter) or {}).get("type")
+    return kind if isinstance(kind, str) else "string"
 
 
 def validate_parameters(operation: Operation, values: JsonObject) -> JsonObject:
@@ -169,7 +169,7 @@ def validate_parameters(operation: Operation, values: JsonObject) -> JsonObject:
         )
         if not valid:
             raise CliError(f"Parameter {name} must be {kind}.")
-        definition = object_value(parameter.get("schema", {}), "parameter schema")
+        definition = parameter_schema(parameter) or {}
         for bound, compare in (("minimum", "minimum"), ("maximum", "maximum")):
             limit = definition.get(bound)
             if isinstance(value, (int, float)) and isinstance(limit, (int, float)):

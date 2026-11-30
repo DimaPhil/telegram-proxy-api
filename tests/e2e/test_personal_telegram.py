@@ -32,7 +32,11 @@ def test_real_account_endpoints():
     settings.telegram_session_dir.mkdir(parents=True, exist_ok=True)
 
     app = create_app(settings=settings)
-    headers = {"Authorization": f"Bearer {settings.api_bearer_token}"} if settings.api_auth_enabled else {}
+    headers = (
+        {"Authorization": f"Bearer {settings.api_bearer_token.get_secret_value() if settings.api_bearer_token else ''}"}
+        if settings.api_auth_enabled
+        else {}
+    )
     with TestClient(app, headers=headers) as client:
         health = client.get("/healthz")
         me = client.get("/me")
@@ -59,7 +63,11 @@ def test_verified_bot_observed_message():
     message_id = os.getenv("E2E_BOT_MESSAGE_ID")
     if not message_id:
         pytest.skip("Set E2E_BOT_MESSAGE_ID to an already observed private-chat message.")
-    headers = {"Authorization": f"Bearer {settings.api_bearer_token}"} if settings.api_auth_enabled else {}
+    headers = (
+        {"Authorization": f"Bearer {settings.api_bearer_token.get_secret_value() if settings.api_bearer_token else ''}"}
+        if settings.api_auth_enabled
+        else {}
+    )
     with TestClient(create_app(settings=settings), headers=headers) as client:
         health = client.get("/healthz").json()["data"]
         assert health["bot_api"]["secretary_connection_verified"]

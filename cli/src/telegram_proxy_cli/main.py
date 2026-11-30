@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import math
 import os
 import sys
 from importlib.metadata import version
@@ -28,6 +29,29 @@ def boolean(value: str) -> bool:
     return value.lower() == "true"
 
 
+def positive_seconds(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a positive number of seconds") from None
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("expected a positive number of seconds")
+    return seconds
+
+
+def request_timeout(args: argparse.Namespace) -> float | None:
+    """--timeout wins over TG_TIMEOUT; None keeps per-operation defaults (30 s JSON, 300 s binary reads)."""
+    if args.timeout is not None:
+        return cast(float, args.timeout)
+    environment = os.environ.get("TG_TIMEOUT", "").strip()
+    if not environment:
+        return None
+    try:
+        return positive_seconds(environment)
+    except argparse.ArgumentTypeError:
+        raise CliError("TG_TIMEOUT must be a positive number of seconds.") from None
+
+
 def json_argument(value: str) -> Json:
     try:
         return cast(Json, json.loads(value))
@@ -42,6 +66,12 @@ def build_parser(catalog: list[Operation]) -> Parser:
     )
     parser.add_argument("--version", action="version", version=f"tg {version('telegram-proxy-cli')}")
     parser.add_argument("--api-url", help="Override API URL; saved tokens stay bound to their saved URL")
+    parser.add_argument(
+        "--timeout",
+        type=positive_seconds,
+        metavar="SECONDS",
+        help="Request timeout (env TG_TIMEOUT); default 30 s, or a 300 s read timeout for binary downloads",
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     login = commands.add_parser("login", help="Validate and save API credentials")
     login.add_argument("--url", required=True)
@@ -160,7 +190,7 @@ def execute(args: argparse.Namespace, catalog: list[Operation]) -> None:
         if not token and not args.anonymous:
             raise CliError("An API bearer token is required (or explicitly use --anonymous).")
         credentials = Credentials(url, token)
-        with ApiClient(credentials) as client:
+        with ApiClient(credentials, timeout=request_timeout(args)) as client:
             client.check_login()
         save_credentials(credentials)
         emit({"authenticated": bool(token), "base_url": url, "saved": True})
@@ -172,7 +202,7 @@ def execute(args: argparse.Namespace, catalog: list[Operation]) -> None:
     if args.command == "auth-status":
         credentials = resolve_credentials(cast(str | None, args.api_url))
         if args.remote:
-            with ApiClient(credentials) as client:
+            with ApiClient(credentials, timeout=request_timeout(args)) as client:
                 client.check_login()
         emit(
             {
@@ -226,11 +256,11 @@ def execute(args: argparse.Namespace, catalog: list[Operation]) -> None:
     if operation.event_stream:
         if body is not None or args.output is not None:
             raise CliError("Event streams print JSON lines to stdout and accept no --body or --output.")
-        with ApiClient(resolve_credentials(cast(str | None, args.api_url))) as client:
+        with ApiClient(resolve_credentials(cast(str | None, args.api_url)), timeout=request_timeout(args)) as client:
             for event in client.stream_events(operation, parameters):
                 emit(event)
         return
-    with ApiClient(resolve_credentials(cast(str | None, args.api_url))) as client:
+    with ApiClient(resolve_credentials(cast(str | None, args.api_url)), timeout=request_timeout(args)) as client:
         emit(
             client.call(
                 operation, parameters, body=body, output=cast(Path | None, args.output), overwrite=bool(args.overwrite)

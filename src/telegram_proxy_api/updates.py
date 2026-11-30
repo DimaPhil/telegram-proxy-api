@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections import deque
 from collections.abc import AsyncIterator, Iterator
@@ -116,14 +117,23 @@ class UpdateHub:
         self._subscriptions.clear()
 
 
+def closed_frame(reason: str) -> bytes:
+    return f"event: closed\ndata: {json.dumps({'reason': reason})}\n\n".encode()
+
+
 async def sse_frames(hub: UpdateHub, chat_ids: frozenset[str], ping_interval: float) -> AsyncIterator[bytes]:
-    """Subscribe on first iteration, so an unstarted response never registers a subscriber."""
+    """Subscribe on first iteration, so an unstarted response never registers a subscriber.
+
+    A stream the server ends itself (overflow, shutdown, Telegram disconnect) sends a final
+    `closed` event, so clients can tell lost events from a normal end and re-sync.
+    """
     with hub.subscribe(chat_ids) as subscription:
         yield READY_FRAME
         while True:
             try:
                 event = await subscription.next(ping_interval)
             except StopAsyncIteration:
+                yield closed_frame(subscription.closed_reason or "closed")
                 return
             if event is None:
                 yield PING_FRAME

@@ -30,7 +30,7 @@ async def require_access_token(
     if not settings.api_auth_enabled:
         return
 
-    expected = settings.api_bearer_token
+    expected = settings.api_bearer_token.get_secret_value() if settings.api_bearer_token else ""
     if not expected:
         raise UnauthorizedError("API auth is enabled but no bearer token is configured.")
     if credentials is None or not compare_digest(credentials.credentials.encode(), expected.encode()):

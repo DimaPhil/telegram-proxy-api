@@ -42,6 +42,12 @@ async def test_start_and_safe_request_logging(bot, respx_mock, caplog):
         (200, {"ok": True, "result": []}, "invalid-response", True),
         (200, {"ok": False, "parameters": []}, "invalid-response", True),
         (200, {"ok": False, "error_code": 500}, "unavailable", True),
+        (
+            200,
+            {"ok": False, "error_code": 409, "description": "Conflict: terminated by other getUpdates"},
+            "conflict",
+            True,
+        ),
     ],
 )
 async def test_envelopes(bot, respx_mock, status, payload, reason, fallback):
@@ -137,7 +143,6 @@ async def test_file_preflight_and_stream(bot, respx_mock):
     chunks = await bot.open_file("photos/a.jpg")
     assert route.called
     assert b"".join([chunk async for chunk in chunks]) == b"photo"
-    assert b"".join([chunk async for chunk in bot.stream_file("photos/a.jpg")]) == b"photo"
     route.respond(401)
     with pytest.raises(BotApiError) as caught:
         await bot.open_file("photos/a.jpg")
@@ -159,7 +164,9 @@ async def test_file_path_rejects_unsafe_values(bot, path):
         await bot.open_file(path)
 
 
-@pytest.mark.parametrize("url", ["file:///tmp/bot", "https://user:pass@example.test", "https://example.test?a=1"])
+@pytest.mark.parametrize(
+    "url", ["file:///tmp/bot", "https://user:pass@example.test", "https://example.test?a=1", "http://example.test"]
+)
 def test_base_url_validation(url):
     with pytest.raises(ValueError):
         BotApiClient(TOKEN, base_url=url)

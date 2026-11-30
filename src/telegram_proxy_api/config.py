@@ -5,10 +5,11 @@ import binascii
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal, Self
-from urllib.parse import urlsplit
 
 from pydantic import AliasChoices, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from .bot_client import validate_bot_api_base_url
 
 
 class Settings(BaseSettings):
@@ -21,8 +22,8 @@ class Settings(BaseSettings):
     )
 
     app_name: str = Field(default="Telegram Proxy API", alias="APP_NAME")
-    app_env: str = Field(default="development", alias="APP_ENV")
-    app_host: str = Field(default="0.0.0.0", alias="APP_HOST")
+    # Loopback by default; the container image sets 0.0.0.0 and Compose publishes it on loopback only.
+    app_host: str = Field(default="127.0.0.1", alias="APP_HOST")
     app_port: int = Field(
         default=4040,
         validation_alias=AliasChoices("PORT", "APP_PORT"),
@@ -30,12 +31,12 @@ class Settings(BaseSettings):
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
 
     telegram_api_id: int = Field(default=0, alias="TELEGRAM_API_ID")
-    telegram_api_hash: str = Field(default="", alias="TELEGRAM_API_HASH")
+    telegram_api_hash: SecretStr = Field(default=SecretStr(""), alias="TELEGRAM_API_HASH")
     telegram_session_name: str = Field(
         default="telegram_proxy",
         alias="TELEGRAM_SESSION_NAME",
     )
-    telegram_session_string: str | None = Field(
+    telegram_session_string: SecretStr | None = Field(
         default=None,
         alias="TELEGRAM_SESSION_STRING",
     )
@@ -50,6 +51,8 @@ class Settings(BaseSettings):
         alias="TELEGRAM_CONNECTION_RETRIES",
     )
     telegram_retry_delay: int = Field(default=1, alias="TELEGRAM_RETRY_DELAY")
+    # Seconds between Telethon health checks; the supervisor reconnects after Telethon's own retries give up.
+    telegram_reconnect_interval: float = Field(default=5.0, alias="TELEGRAM_RECONNECT_INTERVAL", ge=0)
     telegram_flood_sleep_threshold: int = Field(
         default=5,
         alias="TELEGRAM_FLOOD_SLEEP_THRESHOLD",
@@ -83,7 +86,10 @@ class Settings(BaseSettings):
     # Passive updates feed /updates/stream; Telethon fetches gap differences itself, outside the pacer.
     telegram_receive_updates: bool = Field(default=True, alias="TELEGRAM_RECEIVE_UPDATES")
     telegram_updates_queue_limit: int = Field(default=1000, alias="TELEGRAM_UPDATES_QUEUE_LIMIT", ge=1)
-    telegram_updates_ping_interval: float = Field(default=15, alias="TELEGRAM_UPDATES_PING_INTERVAL", gt=0)
+    # Kept below the CLI's 60 s stream read timeout.
+    telegram_updates_ping_interval: float = Field(default=15, alias="TELEGRAM_UPDATES_PING_INTERVAL", gt=0, le=45)
+    # ZIP bundles are spooled to disk before sending; larger media must be downloaded item by item.
+    telegram_bundle_max_bytes: int = Field(default=256 * 1024 * 1024, alias="TELEGRAM_BUNDLE_MAX_BYTES", ge=1)
 
     telegram_bot_mode: Literal["off", "shadow", "primary"] = Field(default="off", alias="TELEGRAM_BOT_MODE")
     telegram_bot_token: SecretStr = Field(default=SecretStr(""), alias="TELEGRAM_BOT_TOKEN")
@@ -99,18 +105,7 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_bot_configuration(self) -> Self:
-        url = urlsplit(self.telegram_bot_api_base_url)
-        if (
-            url.scheme not in {"https", "http"}
-            or not url.hostname
-            or url.username
-            or url.password
-            or url.query
-            or url.fragment
-        ):
-            raise ValueError("Bot API base URL must be an HTTP(S) origin without credentials, query or fragment")
-        if url.scheme == "http" and url.hostname not in {"localhost", "127.0.0.1", "::1"}:
-            raise ValueError("Bot API base URL requires HTTPS except on localhost")
+        validate_bot_api_base_url(self.telegram_bot_api_base_url)
         if self.telegram_bot_mode != "off":
             if not self.telegram_bot_token.get_secret_value().strip() or not self.telegram_bot_owner_user_id:
                 raise ValueError("Bot mode requires a token and positive owner user ID")
@@ -122,13 +117,11 @@ class Settings(BaseSettings):
                 raise ValueError("Bot store key must be base64-encoded 32 random bytes")
         return self
 
-    default_page_size: int = Field(default=25, alias="DEFAULT_PAGE_SIZE")
     max_page_size: int = Field(default=100, alias="MAX_PAGE_SIZE")
-    default_context_size: int = Field(default=5, alias="DEFAULT_CONTEXT_SIZE")
     max_context_size: int = Field(default=20, alias="MAX_CONTEXT_SIZE")
 
     api_auth_enabled: bool = Field(default=False, alias="API_AUTH_ENABLED")
-    api_bearer_token: str | None = Field(default=None, alias="API_BEARER_TOKEN")
+    api_bearer_token: SecretStr | None = Field(default=None, alias="API_BEARER_TOKEN")
 
     @property
     def session_path(self) -> Path:
@@ -136,11 +129,20 @@ class Settings(BaseSettings):
 
     @property
     def session_file_path(self) -> Path:
-        return self.session_path.with_suffix(".session")
+        return session_file_for(self.session_path)
 
     def validate_telegram_credentials(self) -> None:
-        if not self.telegram_api_id or not self.telegram_api_hash:
+        if not self.telegram_api_id or not self.telegram_api_hash.get_secret_value():
             raise ValueError("Telegram API credentials are required")
+
+
+def session_file_for(session_path: Path) -> Path:
+    """Telethon's SQLiteSession appends `.session` unless the name already ends with it."""
+    return (
+        session_path
+        if session_path.name.endswith(".session")
+        else session_path.with_name(session_path.name + ".session")
+    )
 
 
 @lru_cache

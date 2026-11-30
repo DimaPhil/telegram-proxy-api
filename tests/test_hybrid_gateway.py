@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -82,6 +83,9 @@ def telethon():
     provider.start = AsyncMock()
     provider.stop = AsyncMock()
     provider.is_connected.return_value = True
+    provider.healthy.return_value = True
+    provider.knows_peer.return_value = True
+    provider.auth_failed = False
     provider.get_me = AsyncMock(return_value=ContactSummary(id="1", display_name="Owner"))
     provider.get_chat = AsyncMock(return_value=ChatDetail(id="200", title="Telethon chat", type="private"))
     provider.get_message = AsyncMock(return_value=MessageDetail(id="10", chat_id="200", text="historical"))
@@ -95,7 +99,7 @@ def telethon():
         return_value=MessageContext(before=[], message=MessageDetail(id="10", chat_id="200"), after=[])
     )
     provider.stream_message_media = AsyncMock(side_effect=lambda **_: MediaStream("old.txt", "text/plain", 3, chunks()))
-    provider.bundle_message_media = AsyncMock(return_value=MediaBundle("bundle.zip", b"zip"))
+    provider.bundle_message_media = AsyncMock(return_value=MediaBundle("bundle.zip", io.BytesIO(b"zip"), 3))
     provider.download_chat_photo = AsyncMock(return_value=ChatPhoto("chat-100-photo.jpg", "image/jpeg", b"jpg"))
     return provider
 
@@ -179,7 +183,8 @@ async def test_whitelisted_metadata_errors_fall_back(hybrid, reason):
     bot.get_chat.side_effect = BotApiError(reason)
     result = await gateway.get_chat("-100")
     assert result.meta.provider == "telethon" and result.meta.fallback_used
-    assert gateway.health_status().status == "degraded"
+    # A chat the bot cannot see is this request's problem; provider-wide failures degrade health.
+    assert gateway.health_status().status == ("ok" if reason == "not-found" else "degraded")
 
 
 @pytest.mark.parametrize("reason,status", [("auth-required", 503), ("rate-limited", 429), ("bad-request", 400)])
@@ -248,7 +253,8 @@ async def test_bot_survives_telethon_start_failure(hybrid_settings, telethon):
     gateway = TelegramGateway(hybrid_settings, telethon=telethon, bot=FakeBot())
     await gateway.start()
     assert (await gateway.get_message(chat_ref="200", message_id=10)).meta.provider == "bot_api"
-    assert gateway.health_status().telegram_connected and gateway.health_status().status == "degraded"
+    health = gateway.health_status()
+    assert health.bot_api.healthy and not health.telegram_connected and health.status == "degraded"
     with pytest.raises(TelegramProxyError) as error:
         await gateway.list_chats(page=1, page_size=10)
     assert error.value.status_code == 503
@@ -548,3 +554,90 @@ async def test_gateway_stream_closes_before_iteration(hybrid):
     stream = await gateway.stream_message_media(chat_ref="200", message_id=10, media_id="10:0")
     await stream.chunks.aclose()
     assert opened.closed
+
+
+async def test_request_scoped_bot_errors_never_block_other_requests(hybrid):
+    gateway, bot, _ = hybrid
+    bot.get_chat.side_effect = BotApiError("bad-request")
+    with pytest.raises(BotApiError):
+        await gateway.get_chat("-100")
+    # The bad reference was this request's problem: cached reads keep working and health stays ok.
+    assert (await gateway.get_message(chat_ref="200", message_id=10)).meta.provider == "bot_api"
+    assert gateway.health_status().status == "ok"
+
+
+async def test_poll_gap_clears_cache_before_serving(hybrid, monkeypatch):
+    gateway, _, telethon = hybrid
+    assert gateway.store is not None
+    future = gateway.store._clock() + 25 * 3600
+    monkeypatch.setattr(gateway.store, "_clock", lambda: future)
+
+    result = await gateway.get_message(chat_ref="200", message_id=10)
+
+    assert result.meta.provider == "telethon" and result.meta.fallback_used
+    assert gateway.store.get_message("connection", 200, 10) is None
+    assert gateway.health_status().status == "degraded"
+
+
+async def test_resolve_prefers_telethon_when_the_session_lacks_the_peer(hybrid):
+    gateway, bot, telethon = hybrid
+    telethon.knows_peer.return_value = False
+
+    result = await gateway.resolve("@public_group")
+
+    assert result.meta.provider == "telethon" and not result.meta.fallback_used
+    bot.get_chat.assert_not_called()
+
+
+def supervised(settings, telethon, **updates):
+    from telegram_proxy_api.updates import UpdateHub
+
+    telethon.reconnect = AsyncMock()
+    telethon.updates = UpdateHub(10)
+    return TelegramGateway(
+        settings.model_copy(update={"telegram_reconnect_interval": 0.01, **updates}), telethon=telethon
+    )
+
+
+async def test_supervisor_reconnects_and_closes_streams_after_telethon_gives_up(settings, telethon):
+    gateway = supervised(settings, telethon)
+    await gateway.start()
+    with telethon.updates.subscribe(frozenset({"1"})) as subscription:
+        telethon.is_connected.return_value = False
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+            if telethon.reconnect.await_count:
+                break
+        assert telethon.reconnect.await_count >= 1
+        assert subscription.closed_reason == "telegram-disconnected"
+    await gateway.stop()
+
+
+async def test_supervisor_retries_a_failed_hybrid_start(hybrid_settings, telethon):
+    telethon.start.side_effect = [ConnectionError("offline"), None]
+    gateway = supervised(hybrid_settings, telethon)
+    gateway.bot = FakeBot()
+    await gateway.start()
+    assert gateway.health_status().telethon.healthy is False
+    for _ in range(100):
+        await asyncio.sleep(0.01)
+        if gateway.health_status().telethon.healthy:
+            break
+    assert gateway.health_status().telethon.healthy
+    assert telethon.get_me.await_count == 1  # Owner identity is verified once Telethon is up.
+    await gateway.stop()
+
+
+async def test_supervisor_stops_on_a_rejected_session(settings, telethon):
+    gateway = supervised(settings, telethon)
+    await gateway.start()
+    telethon.auth_failed = True
+    with pytest.raises(AuthenticationRequiredError):
+        await gateway.list_chats(page=1, page_size=1)
+    for _ in range(100):
+        await asyncio.sleep(0.01)
+        if gateway._supervisor_task is not None and gateway._supervisor_task.done():
+            break
+    assert gateway._supervisor_task is not None and gateway._supervisor_task.done()
+    telethon.reconnect.assert_not_awaited()
+    await gateway.stop()

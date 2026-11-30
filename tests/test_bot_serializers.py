@@ -38,8 +38,10 @@ def test_chat_mapping_preserves_existing_defaults_and_large_ids() -> None:
     assert chat.title == "Group"
     assert chat.about == "About"
     assert chat.participant_count is None
-    assert chat.unread_count == 0
-    assert chat.archived is False
+    # Dialog state is unknown from getChat, so it is null rather than invented.
+    assert chat.unread_count is None
+    assert chat.archived is None
+    assert chat.type == "supergroup"
     assert (
         serialize_bot_chat(
             {
@@ -133,8 +135,9 @@ def test_media_types_and_priority(kind: str) -> None:
     assert media.duration_seconds == 3
     assert bot_media_object(raw) == raw[kind]
     if kind != "document":
+        # Telegram adds a compatibility `document` (e.g. to every GIF); the specific kind wins.
         raw["document"] = file("document")
-        assert serialize_bot_message(raw).media[0].kind == "document"
+        assert serialize_bot_message(raw).media[0].kind == ("gif" if kind == "animation" else kind)
 
 
 @pytest.mark.parametrize(

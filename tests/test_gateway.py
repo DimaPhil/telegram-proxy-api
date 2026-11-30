@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -13,12 +14,15 @@ from telethon.tl.functions.messages import GetCommonChatsRequest
 from telethon.tl.tlobject import TLObject
 
 from telegram_proxy_api import gateway as gateway_module
+from telegram_proxy_api import pacing as pacing_module
 from telegram_proxy_api.errors import (
     AuthenticationRequiredError,
     BadRequestError,
+    BundleTooLargeError,
     LocalRateLimitError,
     ResourceNotFoundError,
     TelegramAccountFrozenError,
+    TelegramConnectionError,
     TelegramFloodWaitError,
 )
 from telegram_proxy_api.gateway import MessageFilter
@@ -93,7 +97,9 @@ class FakeClient:
     def is_connected(self):
         return self.connected
 
-    async def get_me(self):
+    async def get_me(self, input_peer=False):
+        if input_peer:
+            return types.InputPeerUser(user_id=1, access_hash=11)
         return make_user(1, first_name="Owner")
 
     async def get_input_entity(self, lookup):
@@ -106,7 +112,11 @@ class FakeClient:
     async def get_entity(self, lookup):
         if isinstance(lookup, TLObject):
             self.full_entity_lookups.append(lookup)
-            return self.full_entities[utils.get_peer_id(lookup)]
+            peer_id = utils.get_peer_id(lookup)
+            if peer_id not in self.full_entities:
+                # Telethon raises ValueError for peers it cannot find.
+                raise ValueError(f"Could not find the input entity for {lookup!r}")
+            return self.full_entities[peer_id]
         self.remote_lookups.append(lookup)
         await asyncio.sleep(0)
         if lookup not in self.entities:
@@ -156,7 +166,10 @@ class FakeClient:
             if (not offset_id or message.id < offset_id)
             and (offset_date is None or message.date < offset_date)
             and (sender_id is None or message.sender_id == sender_id)
-        ][add_offset:]
+        ]
+        # Like Telethon: SearchGlobalRequest has no add_offset, so global search ignores it.
+        if entity is not None:
+            selected = selected[add_offset:]
         for message in selected if limit is None else selected[:limit]:
             self.yielded += 1
             yield message
@@ -227,10 +240,10 @@ async def test_list_chats_returns_page(gateway, fake_client):
 
 @pytest.mark.asyncio
 async def test_health_status_and_get_me(gateway):
-    health = gateway.health_status()
+    healthy = gateway.healthy()
     me = await gateway.get_me()
 
-    assert health.telegram_connected is False
+    assert healthy is False
     assert me.display_name == "Owner User"
 
 
@@ -511,9 +524,14 @@ async def test_bundle_message_media_creates_zip(gateway, fake_client):
     bundle = await gateway.bundle_message_media(chat_ref="200", message_id=10, include_album=False)
 
     assert bundle.file_name.endswith(".zip")
-    archive = zipfile.ZipFile(io.BytesIO(bundle.content))
-    assert "manifest.json" in archive.namelist()
+    payload = b"".join([chunk async for chunk in bundle.chunks()])
+    assert bundle.size_bytes == len(payload)
+    archive = zipfile.ZipFile(io.BytesIO(payload))
+    assert archive.namelist() == ["manifest.json", "photo.jpg"]
+    assert archive.getinfo("photo.jpg").compress_type == zipfile.ZIP_STORED
     assert archive.read("photo.jpg") == b"zip-payload"
+    [entry] = json.loads(archive.read("manifest.json"))
+    assert entry["archive_name"] == "photo.jpg"
 
 
 @pytest.mark.asyncio
@@ -590,7 +608,8 @@ async def test_webpage_media_download_and_bundle_use_embedded_file(gateway, fake
     stream = await gateway.stream_message_media(chat_ref="200", message_id=10, media_id=items[0].media_id)
     assert b"".join([chunk async for chunk in stream.chunks]) == b"preview"
     bundle = await gateway.bundle_message_media(chat_ref="200", message_id=10, include_album=False)
-    with zipfile.ZipFile(io.BytesIO(bundle.content)) as archive:
+    payload = b"".join([chunk async for chunk in bundle.chunks()])
+    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
         assert archive.read(stream.file_name) == b"preview"
 
 
@@ -688,7 +707,7 @@ async def test_missing_username_is_resolved_once_then_negatively_cached(gateway,
 @pytest.mark.asyncio
 async def test_negative_resolve_cache_expires_is_bounded_and_can_be_disabled(settings, fake_client, monkeypatch):
     clock = [1000.0]
-    monkeypatch.setattr(gateway_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(pacing_module.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(gateway_module, "_UNRESOLVABLE_CACHE_LIMIT", 2)
     gateway = TelegramGateway(settings, client_factory=lambda *args, **kwargs: fake_client)
     gateway._client = fake_client
@@ -753,8 +772,8 @@ async def test_unknown_numeric_reference_is_not_found(gateway):
 
 def test_sliding_window_budget_expires_old_events(monkeypatch):
     clock = [100.0]
-    monkeypatch.setattr(gateway_module.time, "monotonic", lambda: clock[0])
-    budget = gateway_module._SlidingWindowBudget(limit=2, window=10)
+    monkeypatch.setattr(pacing_module.time, "monotonic", lambda: clock[0])
+    budget = pacing_module.SlidingWindowBudget(limit=2, window=10)
 
     assert (budget.reserve(), budget.reserve()) == (0, 0)
     clock[0] = 104.0
@@ -765,7 +784,7 @@ def test_sliding_window_budget_expires_old_events(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_request_pacer_bounds_concurrency_and_spaces_starts():
-    pacer = gateway_module._RequestPacer(max_in_flight=1, min_interval=0.02)
+    pacer = pacing_module.RequestPacer(max_in_flight=1, min_interval=0.02)
     active = 0
     peak = 0
     starts: list[float] = []
@@ -795,15 +814,17 @@ async def test_media_streams_share_the_download_concurrency_limit(settings, fake
     media, file = make_media(payload=b"payload", file_name="photo.jpg")
     fake_client.messages_by_id[10] = make_message(10, media=media, file=file)
 
+    # The permit is taken before headers are sent (the first chunk is prefetched), so a second
+    # download waits for it instead of starting a response it cannot serve yet.
     first = await gateway.stream_message_media(chat_ref="200", message_id=10, media_id="10:0")
-    second = await gateway.stream_message_media(chat_ref="200", message_id=10, media_id="10:0")
-    await anext(first.chunks)
-    waiting = asyncio.create_task(anext(second.chunks))
+    waiting = asyncio.create_task(gateway.stream_message_media(chat_ref="200", message_id=10, media_id="10:0"))
     await asyncio.sleep(0.01)
     assert not waiting.done()
+    assert await anext(first.chunks) == b"pay"
 
     await first.chunks.aclose()
-    assert await asyncio.wait_for(waiting, timeout=1) == b"pay"
+    second = await asyncio.wait_for(waiting, timeout=1)
+    assert await anext(second.chunks) == b"pay"
     await second.chunks.aclose()
 
 
@@ -843,7 +864,7 @@ async def test_download_chat_photo_fetches_full_entity_for_session_cached_peer(g
     photo = await gateway.download_chat_photo(f"-100{channel_id}")
 
     assert fake_client.profile_photo_calls[0][0] is channel
-    assert photo.file_name == f"chat-{channel_id}-photo.jpg"
+    assert photo.file_name == f"chat--100{channel_id}-photo.jpg"  # The marked id, as /resolve returns it.
 
 
 @pytest.mark.asyncio
@@ -852,3 +873,267 @@ async def test_download_chat_photo_without_photo_is_not_found(gateway, fake_clie
 
     with pytest.raises(ResourceNotFoundError, match="has no profile photo"):
         await gateway.download_chat_photo("200")
+
+
+def channel_message(message_id: int, channel_id: int, *, sender_id: int = 100):
+    message = make_message(message_id, sender_id=sender_id)
+    message.peer_id = types.PeerChannel(channel_id)
+    return message
+
+
+@pytest.mark.asyncio
+async def test_channel_messages_report_the_marked_chat_id(gateway, fake_client):
+    channel = types.InputPeerChannel(channel_id=1234567890, access_hash=5)
+    fake_client.input_entities.append((types.PeerChannel(1234567890), channel))
+    fake_client.history_messages = [make_message(7)]
+
+    messages, _ = await gateway.list_messages(chat_ref="-1001234567890", page=1, page_size=5)
+
+    assert messages[0].chat_id == "-1001234567890"
+    # The bare id is not cached, so a user with the same digits cannot be shadowed by the channel.
+    assert "1234567890" not in gateway._entity_cache
+
+
+def test_positive_ids_never_become_phantom_basic_groups(gateway):
+    candidates = gateway._lookup_candidates("987654")
+    assert not any(isinstance(candidate, types.PeerChat) for candidate in candidates)
+    assert candidates[0] == types.PeerUser(987654)
+
+
+@pytest.mark.asyncio
+async def test_global_search_pages_locally_and_reports_each_hits_chat(gateway, fake_client):
+    fake_client.search_messages = [channel_message(index, 1000 + index) for index in range(10, 4, -1)]
+
+    first, first_meta = await gateway.search_messages(query="x", chat_ref=None, page=1, page_size=2)
+    second, _ = await gateway.search_messages(query="x", chat_ref=None, page=2, page_size=2)
+
+    assert [message.id for message in first] == ["10", "9"]
+    assert [message.id for message in second] == ["8", "7"]
+    assert [message.chat_id for message in second] == ["-1000000001008", "-1000000001007"]
+    assert first_meta.next_before_id is None
+    assert fake_client.iter_calls[1]["limit"] == 5
+    with pytest.raises(BadRequestError, match="at most 1000"):
+        await gateway.search_messages(query="x", chat_ref=None, page=11, page_size=100)
+
+
+@pytest.mark.asyncio
+async def test_global_search_with_dates_can_page(gateway, fake_client):
+    fake_client.search_messages = [dated_message(index, day=index, sender_id=1) for index in range(9, 0, -1)]
+    for message in fake_client.search_messages:
+        message.peer_id = types.PeerUser(1)
+
+    messages, _ = await gateway.search_messages(
+        query="x", chat_ref=None, page=2, page_size=2, filters=MessageFilter(since=datetime(2026, 5, 4, tzinfo=UTC))
+    )
+
+    assert [message.id for message in messages] == ["7", "6"]
+
+
+@pytest.mark.asyncio
+async def test_until_is_exclusive_even_when_telegram_returns_the_boundary(gateway, fake_client):
+    fake_client.input_entities.append((200, make_chat(200)))
+    boundary = dated_message(5, day=5, sender_id=1)
+    fake_client.history_messages = [boundary, dated_message(4, day=4, sender_id=1)]
+    until = datetime(2026, 5, 6, tzinfo=UTC)
+    boundary.date = until  # Telegram's offset_date boundary is not guaranteed to be exclusive.
+
+    messages, _ = await gateway.list_messages(
+        chat_ref="200", page=1, page_size=5, filters=MessageFilter(until=until + timedelta(seconds=1))
+    )
+    assert [message.id for message in messages] == ["5", "4"]
+    messages, _ = await gateway.list_messages(chat_ref="200", page=1, page_size=5, filters=MessageFilter(until=until))
+    assert [message.id for message in messages] == ["4"]
+
+
+@pytest.mark.asyncio
+async def test_private_sender_filter_scans_a_bounded_window_and_returns_a_cursor(gateway, fake_client, monkeypatch):
+    monkeypatch.setattr(gateway_module, "_LOCAL_FILTER_SCAN_LIMIT", 3)
+    fake_client.input_entities.append((300, AUTHOR))
+    fake_client.history_messages = [dated_message(index, day=index, sender_id=1) for index in range(9, 0, -1)]
+    fake_client.history_messages[-1].sender_id = 300
+
+    messages, meta = await gateway.list_messages(
+        chat_ref="300", page=1, page_size=5, filters=MessageFilter(from_user="300")
+    )
+
+    assert messages == []
+    assert meta.next_before_id == 7  # The last scanned message: continue with before_id.
+    assert fake_client.yielded == 3
+
+
+@pytest.mark.asyncio
+async def test_from_user_me_filters_a_private_chat_by_the_owner(gateway, fake_client):
+    fake_client.input_entities.append((300, AUTHOR))
+    fake_client.history_messages = [
+        dated_message(3, day=3, sender_id=300),
+        dated_message(2, day=2, sender_id=1),
+    ]
+
+    messages, _ = await gateway.list_messages(
+        chat_ref="300", page=1, page_size=5, filters=MessageFilter(from_user="me")
+    )
+
+    assert [message.id for message in messages] == ["2"]
+
+
+def geo_message(message_id: int):
+    return types.Message(
+        id=message_id,
+        peer_id=types.PeerChannel(200),
+        message="here",
+        date=datetime(2024, 1, 1, tzinfo=UTC),
+        media=types.MessageMediaGeo(geo=types.GeoPoint(long=1.0, lat=2.0, access_hash=3)),
+    )
+
+
+@pytest.mark.asyncio
+async def test_non_file_media_is_not_advertised_or_bundled(gateway, fake_client):
+    fake_client.input_entities.append((200, make_chat(200)))
+    fake_client.messages_by_id[10] = geo_message(10)
+
+    detail = await gateway.get_message(chat_ref="200", message_id=10)
+    items, _ = await gateway.get_message_media(chat_ref="200", message_id=10, include_album=False)
+
+    assert (detail.has_media, detail.media_count, items) == (False, 0, [])
+    with pytest.raises(ResourceNotFoundError, match="downloadable media"):
+        await gateway.bundle_message_media(chat_ref="200", message_id=10, include_album=False)
+
+
+@pytest.mark.asyncio
+async def test_bundle_names_are_sanitized_and_never_shadow_the_manifest(gateway, fake_client):
+    import io
+    import zipfile
+
+    fake_client.input_entities.append((200, make_chat(200)))
+    first, first_file = make_media(payload=b"one", file_name="../../.ssh/authorized_keys")
+    second, second_file = make_media(payload=b"two", file_name="manifest.json")
+    fake_client.messages_by_id[10] = make_message(10, media=first, file=first_file, grouped_id=5)
+    fake_client.range_messages = [
+        make_message(10, media=first, file=first_file, grouped_id=5),
+        make_message(11, media=second, file=second_file, grouped_id=5),
+    ]
+
+    bundle = await gateway.bundle_message_media(chat_ref="200", message_id=10, include_album=True)
+    archive = zipfile.ZipFile(io.BytesIO(b"".join([chunk async for chunk in bundle.chunks()])))
+
+    assert archive.namelist() == ["manifest.json", "authorized_keys", "manifest-1.json"]
+    manifest = json.loads(archive.read("manifest.json"))
+    assert [entry["archive_name"] for entry in manifest] == ["authorized_keys", "manifest-1.json"]
+    assert archive.read("manifest-1.json") == b"two"
+
+
+@pytest.mark.asyncio
+async def test_bundle_over_the_size_limit_is_rejected_before_downloading(settings, fake_client):
+    limited = settings.model_copy(update={"telegram_bundle_max_bytes": 4})
+    gateway = TelegramGateway(limited, client_factory=lambda *args, **kwargs: fake_client)
+    gateway._client, gateway._started = fake_client, True
+    fake_client.input_entities.append((200, make_chat(200)))
+    media, file = make_media(payload=b"too-large")
+    fake_client.messages_by_id[10] = make_message(10, media=media, file=file)
+
+    with pytest.raises(BundleTooLargeError) as caught:
+        await gateway.bundle_message_media(chat_ref="200", message_id=10, include_album=False)
+    assert caught.value.status_code == 413
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["stream", "bundle"])
+async def test_download_errors_become_http_errors_before_headers(gateway, fake_client, monkeypatch, operation):
+    fake_client.input_entities.append((200, make_chat(200)))
+    media, file = make_media(payload=b"payload")
+    fake_client.messages_by_id[10] = make_message(10, media=media, file=file)
+
+    async def flooded(_media):
+        raise rpc_errors.FloodWaitError(request=None, capture=42)
+        yield b""  # pragma: no cover - makes this an async generator
+
+    monkeypatch.setattr(fake_client, "iter_download", flooded)
+    with pytest.raises(TelegramFloodWaitError) as caught:
+        if operation == "stream":
+            await gateway.stream_message_media(chat_ref="200", message_id=10, media_id="10:0")
+        else:
+            await gateway.bundle_message_media(chat_ref="200", message_id=10, include_album=False)
+    assert caught.value.headers["Retry-After"] == "42"
+    # The permit was released, so the next download is not blocked.
+    assert gateway._download_limiter._value == gateway.settings.telegram_download_concurrency
+
+
+@pytest.mark.asyncio
+async def test_revoked_session_is_reported_as_authentication_and_remembered(gateway):
+    async def revoked():
+        raise rpc_errors.SessionRevokedError(request=None)
+
+    with pytest.raises(AuthenticationRequiredError, match="revoked"):
+        await gateway._call(revoked())
+    assert gateway.auth_failed and not gateway.healthy()
+
+
+@pytest.mark.asyncio
+async def test_connection_failures_are_503_not_500(gateway):
+    async def dropped():
+        raise ConnectionError("reset")
+
+    with pytest.raises(TelegramConnectionError) as caught:
+        await gateway._call(dropped())
+    assert caught.value.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_chat_detail_reads_about_and_member_count_from_the_full_channel(gateway, fake_client, monkeypatch):
+    channel = types.Channel(
+        id=1234567890,
+        title="News",
+        photo=types.ChatPhotoEmpty(),
+        date=datetime(2024, 1, 1, tzinfo=UTC),
+        access_hash=5,
+        broadcast=True,
+    )
+    fake_client.input_entities.append((types.PeerChannel(1234567890), channel))
+    requests = []
+
+    async def call(request):
+        requests.append(request)
+        return SimpleNamespace(full_chat=SimpleNamespace(about="Daily news", participants_count=42))
+
+    monkeypatch.setattr(fake_client, "__call__", call, raising=False)
+    monkeypatch.setattr(type(fake_client), "__call__", lambda self, request: call(request))
+
+    chat = await gateway.get_chat("-1001234567890")
+
+    assert (chat.about, chat.participant_count) == ("Daily news", 42)
+    assert (chat.unread_count, chat.archived, chat.last_message_at) == (None, None, None)
+    assert type(requests[0]).__name__ == "GetFullChannelRequest"
+
+
+@pytest.mark.asyncio
+async def test_chat_pages_reuse_recent_dialogs(gateway, fake_client):
+    calls = []
+    original = fake_client.get_dialogs
+
+    async def counted(limit=None):
+        calls.append(limit)
+        return await original(limit=limit)
+
+    fake_client.get_dialogs = counted
+    fake_client.dialogs = [make_dialog(make_chat(index)) for index in range(10)]
+
+    await gateway.list_chats(page=3, page_size=2)
+    await gateway.list_chats(page=1, page_size=2)
+    await gateway.list_chats(page=2, page_size=2)
+
+    assert calls == [7]
+
+
+def test_expiring_keys_are_bounded_and_expire(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(pacing_module.time, "monotonic", lambda: clock[0])
+    keys = pacing_module.ExpiringKeys(ttl=10, limit=2)
+    keys.add("a")
+    keys.add("b")
+    keys.add("c")
+    assert "a" not in keys and "b" in keys and "c" in keys and len(keys) == 2
+    clock[0] = 11
+    assert "b" not in keys
+    disabled = pacing_module.ExpiringKeys(ttl=0, limit=2)
+    disabled.add("a")
+    assert "a" not in disabled

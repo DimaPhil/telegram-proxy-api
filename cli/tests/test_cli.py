@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import patch
 
@@ -93,6 +94,95 @@ def test_errors_do_not_follow_redirects_or_retry_or_reveal_token(status: int) ->
         assert caught.value.retry_after == "17"
 
 
+def test_validation_error_list_is_summarized_without_input() -> None:
+    items = [
+        {
+            "type": "value_error",
+            "loc": ["query", "chat_ids"],
+            "msg": "Invalid chat id '@x'; use numeric marked ids.",
+            "input": "secret-input-value",
+        },
+        {"type": "int_parsing", "loc": ["path", "message_id"], "msg": "Input should be a valid integer", "input": "z"},
+        {"msg": "x" * 1000},
+        "not-an-object",
+        *({"loc": ["query", f"p{index}"], "msg": "bad"} for index in range(5)),
+    ]
+    response = httpx.Response(422, json={"detail": items})
+    with ApiClient(
+        Credentials("https://api.example", "test-secret"), transport=httpx.MockTransport(lambda _: response)
+    ) as client:
+        with pytest.raises(CliError) as caught:
+            client.call(operation("me"), {})
+    message = str(caught.value)
+    assert message.startswith(
+        "query.chat_ids: Invalid chat id '@x'; use numeric marked ids. "
+        "path.message_id: Input should be a valid integer. "
+    )
+    assert "secret-input-value" not in message
+    assert "p0" in message and "p1" not in message
+    assert message.endswith("(4 more validation errors.)")
+    assert len(message) < 1000
+    assert caught.value.status == 422
+    assert "type" not in caught.value.payload()
+
+
+def test_token_is_redacted_before_detail_truncation() -> None:
+    token = "boundary-secret-token"
+    response = httpx.Response(500, json={"detail": "x" * 1990 + token})
+    with ApiClient(
+        Credentials("https://api.example", token), transport=httpx.MockTransport(lambda _: response)
+    ) as client:
+        with pytest.raises(CliError) as caught:
+            client.call(operation("me"), {})
+    assert "boundary" not in str(caught.value)
+    assert len(str(caught.value)) == 2000
+
+
+def test_unusable_validation_list_keeps_generic_message() -> None:
+    response = httpx.Response(422, json={"detail": [{"loc": ["query"]}, 3]})
+    with ApiClient(Credentials("https://api.example", ""), transport=httpx.MockTransport(lambda _: response)) as client:
+        with pytest.raises(CliError, match=r"HTTP 422"):
+            client.call(operation("me"), {})
+
+
+@pytest.mark.parametrize(
+    ("problem", "expected"),
+    [
+        ("https://telegram-proxy/errors/local-rate-limit", "local-rate-limit"),
+        ("https://telegram-proxy/errors/bundle-too-large/", "bundle-too-large"),
+        ("about:blank", None),
+        (None, None),
+        (7, None),
+        ("https://telegram-proxy/errors/Not Valid", None),
+        ("http://[broken", None),
+    ],
+)
+def test_problem_type_is_exposed_as_last_segment(problem: object, expected: str | None) -> None:
+    body: dict[str, object] = {"title": "Too Many Requests", "status": 429, "detail": "Local budget exhausted."}
+    if problem is not None:
+        body["type"] = problem
+    response = httpx.Response(429, headers={"Retry-After": "5"}, json=body)
+    with ApiClient(Credentials("https://api.example", ""), transport=httpx.MockTransport(lambda _: response)) as client:
+        with pytest.raises(CliError) as caught:
+            client.call(operation("me"), {})
+    payload = caught.value.payload()
+    assert payload["error"] == "Local budget exhausted."
+    assert payload.get("type") == expected
+    assert payload["retry_after"] == "5"
+
+
+def test_problem_type_reaches_stderr(capsys: pytest.CaptureFixture[str]) -> None:
+    save_credentials(Credentials("https://api.example", ""))
+    error = CliError("Telegram session needs re-authentication.", status=503, problem_type="telegram-auth-required")
+    with patch.object(ApiClient, "call", side_effect=error):
+        assert main(["me"]) == 1
+    assert json.loads(capsys.readouterr().err) == {
+        "error": "Telegram session needs re-authentication.",
+        "status": 503,
+        "type": "telegram-auth-required",
+    }
+
+
 def test_transport_error_is_sanitized() -> None:
     def handle(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("secret-transport-details", request=request)
@@ -147,12 +237,47 @@ def test_interrupted_download_leaves_existing_file(tmp_path: Path) -> None:
         "https://example.com/#x",
         "https://example.com:bad",
         "file:///tmp/api",
-        "https://example.com\n",
+        "https://example.com/a\nb",
+        "https://exa mple.com",
     ],
 )
 def test_unsafe_urls_rejected(url: str) -> None:
     with pytest.raises(CliError):
         normalize_url(url)
+
+
+def test_url_surrounding_whitespace_is_stripped_before_validation() -> None:
+    assert normalize_url("  https://Example.com/api/\n") == "https://example.com/api"
+
+
+@pytest.mark.parametrize("token", ["tök", "has space", "line\nbreak", "tab\t", "\x7f"])
+def test_invalid_tokens_are_rejected_without_echo(
+    token: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(CliError, match="invalid characters") as caught:
+        Credentials("https://api.example", token)
+    assert token not in str(caught.value)
+    # Environment override, as resolved for every API command.
+    monkeypatch.setenv("TG_API_TOKEN", f"x{token}y")
+    assert main(["me"]) == 1
+    error = json.loads(capsys.readouterr().err)
+    assert error == {"error": "API bearer token contains invalid characters."}
+    # Login reads the same environment variable and must fail before contacting the API.
+    with patch.object(ApiClient, "check_login") as check:
+        assert main(["login", "--url", "https://api.example"]) == 1
+    check.assert_not_called()
+    assert "invalid characters" in json.loads(capsys.readouterr().err)["error"]
+    assert not config_path().exists()
+
+
+def test_saved_credentials_with_invalid_token_fail_specifically() -> None:
+    path = config_path()
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"base_url": "https://api.example", "token": "bad\u00e9token"}))
+    path.chmod(0o600)
+    with pytest.raises(CliError) as caught:
+        load_credentials()
+    assert str(caught.value) == "API bearer token contains invalid characters."
 
 
 def test_saved_credentials_are_private_and_origin_bound(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -201,6 +326,36 @@ def test_parameter_validation_and_json_errors(capsys: pytest.CaptureFixture[str]
     assert "error" in json.loads(capsys.readouterr().err)
     assert main(["messages", "get"]) == 1
     assert "error" in json.loads(capsys.readouterr().err)
+
+
+def test_optional_union_bounds_are_enforced_locally(capsys: pytest.CaptureFixture[str]) -> None:
+    item = operation("messages_list")
+    before_id = next(parameter for parameter in item.parameters if parameter["name"] == "before_id")
+    assert "anyOf" in before_id["schema"]
+    with pytest.raises(CliError, match="minimum 1"):
+        validate_parameters(item, {"chat_id": "1", "before_id": 0})
+    validate_parameters(item, {"chat_id": "1", "before_id": 1})
+    assert main(["messages", "list", "--chat-id", "1", "--before-id", "0"]) == 1
+    assert "minimum" in json.loads(capsys.readouterr().err)["error"]
+    union = Operation(
+        "future",
+        "GET",
+        "/future",
+        {},
+        (
+            {
+                "name": "mode",
+                "in": "query",
+                "schema": {"anyOf": [{"type": "string", "enum": ["a", "b"]}, {"type": "null"}]},
+            },
+            {"name": "size", "in": "query", "schema": {"anyOf": [{"type": "integer", "maximum": 3}, {"type": "null"}]}},
+        ),
+    )
+    validate_parameters(union, {"mode": "a", "size": 3})
+    with pytest.raises(CliError, match="Invalid value for mode"):
+        validate_parameters(union, {"mode": "c"})
+    with pytest.raises(CliError, match="maximum 3"):
+        validate_parameters(union, {"size": 4})
 
 
 def test_operations_discovery_is_offline(capsys: pytest.CaptureFixture[str]) -> None:
@@ -318,8 +473,10 @@ def test_event_stream_yields_json_events_and_skips_pings() -> None:
 
     item = operation("updates_stream")
     assert item.event_stream and not item.binary
+    events: list[object] = []
     with ApiClient(Credentials("https://api.example", ""), transport=httpx.MockTransport(handle)) as client:
-        events = list(client.stream_events(item, {"chat_ids": "-1001,-1002"}))
+        with pytest.raises(CliError, match="ended without a close event"):
+            events.extend(client.stream_events(item, {"chat_ids": "-1001,-1002"}))
         with pytest.raises(CliError, match="event stream"):
             client.call(item, {"chat_ids": "-1001"})
     assert events == [
@@ -352,6 +509,61 @@ def test_event_stream_transport_error_is_sanitized() -> None:
     assert "secret-details" not in str(caught.value)
 
 
+@pytest.mark.parametrize(
+    ("data", "reason"),
+    [
+        (b'{"reason": "overflow"}', "overflow"),
+        (b'{"reason": "telegram-disconnected"}', "telegram-disconnected"),
+        (b'{"reason": "Shut down\\n now"}', "unknown"),
+        (b"[]", "unknown"),
+    ],
+)
+def test_event_stream_closed_by_server_yields_then_fails(data: bytes, reason: str) -> None:
+    body = b"event: ready\ndata: {}\n\nevent: closed\ndata: " + data + b'\n\nevent: message\ndata: {"late": 1}\n\n'
+    response = httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=body)
+    events: list[object] = []
+    with ApiClient(Credentials("https://api.example", ""), transport=httpx.MockTransport(lambda _: response)) as client:
+        with pytest.raises(CliError) as caught:
+            events.extend(client.stream_events(operation("updates_stream"), {"chat_ids": "-1001"}))
+    assert [event["event"] for event in events] == ["ready", "closed"]  # type: ignore[index]
+    assert str(caught.value) == (f"Event stream closed by server: {reason}. Re-sync with chats latest and reconnect.")
+
+
+def test_updates_stream_command_reports_server_close(capsys: pytest.CaptureFixture[str]) -> None:
+    save_credentials(Credentials("https://api.example", ""))
+    body = b'event: ready\ndata: {}\n\nevent: closed\ndata: {"reason": "shutdown"}\n\n'
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, content=body))
+    original = ApiClient.__init__
+
+    def with_transport(self: ApiClient, credentials: Credentials, **kwargs: object) -> None:
+        original(self, credentials, transport=transport)
+
+    with patch.object(ApiClient, "__init__", with_transport):
+        assert main(["updates", "stream", "--chat-ids=-1001"]) == 1
+    captured = capsys.readouterr()
+    assert [json.loads(line) for line in captured.out.splitlines()] == [
+        {"event": "ready", "data": {}},
+        {"event": "closed", "data": {"reason": "shutdown"}},
+    ]
+    assert json.loads(captured.err) == {
+        "error": "Event stream closed by server: shutdown. Re-sync with chats latest and reconnect."
+    }
+
+
+def test_updates_stream_interrupt_exits_130(capsys: pytest.CaptureFixture[str]) -> None:
+    save_credentials(Credentials("https://api.example", ""))
+
+    def interrupted() -> Iterator[dict[str, object]]:
+        yield {"event": "ready", "data": {}}
+        raise KeyboardInterrupt
+
+    with patch.object(ApiClient, "stream_events", return_value=interrupted()):
+        assert main(["updates", "stream", "--chat-ids=-1001"]) == 130
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {"event": "ready", "data": {}}
+    assert json.loads(captured.err) == {"error": "Interrupted."}
+
+
 def test_updates_stream_command_prints_json_lines(capsys: pytest.CaptureFixture[str]) -> None:
     save_credentials(Credentials("https://api.example", "test-secret"))
     events = [{"event": "ready", "data": {}}, {"event": "message", "data": {"message_id": 1}}]
@@ -374,3 +586,66 @@ def test_join_and_latest_commands_use_their_methods() -> None:
         client.call(operation("chats_join"), {"chat_id": "-1001"})
         client.call(operation("chats_latest"), {"chat_ids": "-1001"})
     assert seen == [("POST", "/chats/-1001/join"), ("GET", "/chats/latest")]
+
+
+def timeouts_seen(
+    arguments: list[str], monkeypatch: pytest.MonkeyPatch, environment: str | None = None
+) -> dict[str, float]:
+    if environment is None:
+        monkeypatch.delenv("TG_TIMEOUT", raising=False)
+    else:
+        monkeypatch.setenv("TG_TIMEOUT", environment)
+    seen: dict[str, float] = {}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.update(request.extensions["timeout"])
+        return httpx.Response(200, json={"data": {}}, content=None if "media" not in request.url.path else b"x")
+
+    transport = httpx.MockTransport(handle)
+    original = ApiClient.__init__
+
+    def with_transport(self: ApiClient, credentials: Credentials, **kwargs: object) -> None:
+        original(self, credentials, transport=transport, timeout=kwargs.get("timeout"))  # type: ignore[arg-type]
+
+    with patch.object(ApiClient, "__init__", with_transport):
+        assert main(arguments) == 0
+    return seen
+
+
+def test_timeout_defaults_flag_and_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    save_credentials(Credentials("https://api.example", ""))
+    download = ["media", "download", "--chat-id", "1", "--message-id", "2", "--media-id", "p"]
+    assert timeouts_seen(["me"], monkeypatch)["read"] == 30
+    binary = timeouts_seen([*download, "--output", str(tmp_path / "a")], monkeypatch)
+    assert binary["read"] == 300 and binary["connect"] == 30
+    assert set(timeouts_seen(["me"], monkeypatch, "12.5").values()) == {12.5}
+    assert set(timeouts_seen([*download, "--output", str(tmp_path / "b")], monkeypatch, "7").values()) == {7}
+    assert set(timeouts_seen(["--timeout", "3", "me"], monkeypatch, "7").values()) == {3}
+    assert set(
+        timeouts_seen(["--timeout", "600", *download, "--output", str(tmp_path / "c")], monkeypatch).values()
+    ) == {600}
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf", "soon"])
+def test_invalid_timeouts_are_rejected(
+    value: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    save_credentials(Credentials("https://api.example", ""))
+    assert main(["--timeout", value, "me"]) == 1
+    assert "positive number of seconds" in json.loads(capsys.readouterr().err)["error"]
+    monkeypatch.setenv("TG_TIMEOUT", value)
+    assert main(["me"]) == 1
+    assert json.loads(capsys.readouterr().err) == {"error": "TG_TIMEOUT must be a positive number of seconds."}
+
+
+def test_event_stream_keeps_its_read_timeout_with_configured_connect_timeout() -> None:
+    seen: dict[str, float] = {}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.update(request.extensions["timeout"])
+        return httpx.Response(200, content=b'event: closed\ndata: {"reason": "overflow"}\n\n')
+
+    with ApiClient(Credentials("https://api.example", ""), transport=httpx.MockTransport(handle), timeout=5) as client:
+        with pytest.raises(CliError, match="overflow"):
+            list(client.stream_events(operation("updates_stream"), {"chat_ids": "-1001"}))
+    assert seen == {"connect": 5, "read": 60, "write": 5, "pool": 5}

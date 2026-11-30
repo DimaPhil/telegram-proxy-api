@@ -22,6 +22,7 @@ from telegram_proxy_api.errors import (
     NotJoinableError,
     ResourceNotFoundError,
     TelegramFloodWaitError,
+    TelegramProxyError,
 )
 from telegram_proxy_api.gateway import TelethonGateway
 from tests.test_gateway import FakeClient
@@ -297,11 +298,11 @@ async def test_latest_answers_all_members_with_one_request_in_request_order(gate
     result = await gateway.latest_messages(ids)
 
     assert [item.model_dump() for item in result] == [
-        {"chat_id": str(OTHER), "member": True, "top_message_id": 20},
-        {"chat_id": "-1001111111111", "member": False, "top_message_id": None},
-        {"chat_id": str(CHANNEL), "member": True, "top_message_id": 10},
-        {"chat_id": str(USER), "member": True, "top_message_id": 30},
-        {"chat_id": str(THIRD), "member": False, "top_message_id": None},
+        {"chat_id": str(OTHER), "member": True, "status": "member", "top_message_id": 20},
+        {"chat_id": "-1001111111111", "member": False, "status": "unknown", "top_message_id": None},
+        {"chat_id": str(CHANNEL), "member": True, "status": "member", "top_message_id": 10},
+        {"chat_id": str(USER), "member": True, "status": "member", "top_message_id": 30},
+        {"chat_id": str(THIRD), "member": False, "status": "not_member", "top_message_id": None},
     ]
     [request] = client.requests_of(GetPeerDialogsRequest)
     assert len(request.peers) == 4  # The id unknown to the session costs nothing.
@@ -459,3 +460,31 @@ async def test_concurrent_joins_join_once_and_the_second_sees_membership(gateway
     assert sorted([first.already_member, second.already_member]) == [False, True]
     assert len(client.requests_of(JoinChannelRequest)) == 1
     assert len(client.requests_of(UpdateNotifySettingsRequest)) == 1
+
+
+@pytest.mark.asyncio
+async def test_latest_marks_rejected_peers_as_skipped(gateway, client):
+    client.know(CHANNEL, OTHER)
+    client.tops.update({CHANNEL: 1, OTHER: 2})
+    client.rejected.add(OTHER)
+
+    first = await gateway.latest_messages([str(CHANNEL), str(OTHER), "-1003333333333"])
+    second = await gateway.latest_messages([str(OTHER)])
+
+    assert [item.status for item in first] == ["member", "skipped", "unknown"]
+    assert second[0].status == "skipped" and not second[0].member
+
+
+@pytest.mark.asyncio
+async def test_latest_does_not_bisect_errors_that_do_not_name_a_peer(gateway, client):
+    client.know(CHANNEL, OTHER)
+    client.failures[GetPeerDialogsRequest] = rpc_errors.RPCError(
+        request=None, message="INPUT_REQUEST_TOO_LONG", code=400
+    )
+
+    with pytest.raises(TelegramProxyError) as caught:
+        await gateway.latest_messages([str(CHANNEL), str(OTHER)])
+
+    assert caught.value.status_code == 502
+    assert len(client.requests_of(GetPeerDialogsRequest)) == 1
+    assert len(gateway._latest_skip) == 0

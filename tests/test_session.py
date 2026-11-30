@@ -46,3 +46,21 @@ def test_normalize_string_session_skips_when_session_exists(tmp_path):
     session_path.with_suffix(".session").touch()
 
     assert session_module.normalize_string_session("session", session_path) is False
+
+
+def test_open_private_session_creates_owner_only_file(tmp_path):
+    path = tmp_path / "sessions" / "owner"
+    session = session_module.open_private_session(path)
+    session.close()
+
+    assert (tmp_path / "sessions" / "owner.session").stat().st_mode & 0o777 == 0o600
+    (tmp_path / "sessions" / "owner.session").chmod(0o644)
+    session_module.open_private_session(path).close()
+    assert (tmp_path / "sessions" / "owner.session").stat().st_mode & 0o777 == 0o600
+
+
+def test_session_file_follows_telethon_suffix_rules(tmp_path):
+    from telegram_proxy_api.config import session_file_for
+
+    assert session_file_for(tmp_path / "owner.prod") == tmp_path / "owner.prod.session"
+    assert session_file_for(tmp_path / "owner.session") == tmp_path / "owner.session"
