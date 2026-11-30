@@ -25,6 +25,8 @@ from telegram_proxy_cli.main import build_parser, main
         (["operations", "call", "messages_get", ""], "--params"),
         (["--api-url", "https://api.example", "chats", ""], "list"),
         (["completion", "install", ""], "--no-shell-init"),
+        (["--t"], "--timeout"),
+        (["--timeout", "10", "chats", ""], "latest"),
     ],
 )
 def test_candidates_follow_parser(words: list[str], expected: str) -> None:
@@ -36,6 +38,7 @@ def test_candidates_follow_parser(words: list[str], expected: str) -> None:
 def test_candidates_do_not_suggest_flags_for_token_value() -> None:
     catalog = operations()
     assert candidates(build_parser(catalog), ["login", "--url", ""], []) == []
+    assert candidates(build_parser(catalog), ["--timeout", ""], []) == []
 
 
 def test_install_is_idempotent_and_preserves_shell_configuration(tmp_path: Path) -> None:

@@ -83,7 +83,8 @@ def test_stream_sends_ready_then_only_requested_chats():
     frames = parse_sse(response.text)
     assert frames[0] == ("ready", {})
     assert frames[1:] == [
-        ("message", {"chat_id": "100", "message_id": 1, "grouped_id": None, "date": "2026-01-01T00:00:00Z"})
+        ("message", {"chat_id": "100", "message_id": 1, "grouped_id": None, "date": "2026-01-01T00:00:00Z"}),
+        ("closed", {"reason": "done"}),
     ]
 
 

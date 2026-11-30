@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 from telethon.tl import types
 
 from telegram_proxy_api.serializers import (
     build_media_descriptors,
+    safe_file_name,
     safe_telegram_dict,
     serialize_chat_summary,
     serialize_contact,
+    serialize_media_descriptor,
     serialize_message_detail,
     serialize_message_summary,
     serialize_peer_ref,
@@ -131,3 +135,41 @@ def test_id_only_input_peer_keeps_its_kind_and_reports_no_name(peer, expected_ty
 
 def test_user_without_names_is_still_a_user():
     assert serialize_peer_ref(types.User(id=5, deleted=True)).type == "user"
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("../../.ssh/authorized_keys", "authorized_keys"),
+        ("C:\\Users\\x\\evil.exe", "evil.exe"),
+        ("line\nbreak.txt", "line_break.txt"),
+        ("..", "fallback"),
+        (None, "fallback"),
+        ("report.pdf", "report.pdf"),
+    ],
+)
+def test_safe_file_name_keeps_only_a_base_name(name, expected):
+    assert safe_file_name(name, "fallback") == expected
+
+
+def test_photo_size_matches_the_size_that_is_downloaded():
+    from datetime import UTC, datetime
+
+    from telethon.tl import types
+    from telethon.tl.custom.file import File
+
+    photo = types.Photo(
+        id=1,
+        access_hash=2,
+        file_reference=b"r",
+        date=datetime(2024, 1, 1, tzinfo=UTC),
+        sizes=[types.PhotoSize(type="y", w=100, h=100, size=900), types.PhotoSize(type="x", w=50, h=50, size=400)],
+        dc_id=2,
+    )
+    message = SimpleNamespace(id=5, grouped_id=None, media=types.MessageMediaPhoto(photo=photo), file=File(photo))
+    message.photo = photo
+
+    descriptor = serialize_media_descriptor(chat_id="1", anchor_message_id=5, message=message)
+
+    # Telethon reports the heaviest size (900) but downloads sizes[-1] (400).
+    assert descriptor.size_bytes == 400

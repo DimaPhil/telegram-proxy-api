@@ -70,6 +70,9 @@ class ChatSummary(BaseModel):
 
 
 class ChatDetail(ChatSummary):
+    # Entity metadata only; dialog state is unknown here, so these are null instead of invented.
+    unread_count: int | None = None  # type: ignore[assignment]
+    archived: bool | None = None  # type: ignore[assignment]
     participant_count: int | None = None
     about: str | None = None
 
@@ -148,7 +151,7 @@ class TelethonHealth(BaseModel):
 
 class HealthStatus(BaseModel):
     status: str
-    telegram_connected: bool
+    telegram_connected: bool = Field(description="True when the Telethon session is connected and authorized.")
     session_file: str
     primary_provider: Literal["bot_api", "telethon"] = "telethon"
     bot_api: BotHealth = Field(default_factory=BotHealth)
@@ -164,7 +167,13 @@ class ChatJoinResult(BaseModel):
 
 class ChatLatest(BaseModel):
     chat_id: str
-    member: bool
+    member: bool = Field(description="True only when status is member.")
+    status: Literal["member", "not_member", "unknown", "skipped"] = Field(
+        description=(
+            "member: newest id known; not_member: left, kicked or not joined; unknown: id not in the session "
+            "or not a valid marked id; skipped: Telegram recently rejected this peer, retried after a cooldown."
+        )
+    )
     top_message_id: int | None = None
 
 

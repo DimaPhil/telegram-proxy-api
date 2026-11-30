@@ -44,7 +44,11 @@ def test_cli_calls_every_api_operation(tmp_path):
                     if parameter.get("required")
                 }
                 if operation.event_stream:
-                    events = list(client.stream_events(operation, params))
+                    events: list[object] = []
+                    # The server ended the stream, so the client reports it after printing the events.
+                    with pytest.raises(CliError, match="closed by server: done"):
+                        for item in client.stream_events(operation, params):
+                            events.append(item)
                     assert events == [
                         {"event": "ready", "data": {}},
                         {
@@ -65,6 +69,7 @@ def test_cli_calls_every_api_operation(tmp_path):
                                 "date": "2026-01-01T00:00:00Z",
                             },
                         },
+                        {"event": "closed", "data": {"reason": "done"}},
                     ]
                     with pytest.raises(CliError):
                         client.call(operation, params)

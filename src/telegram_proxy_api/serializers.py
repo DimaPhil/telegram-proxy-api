@@ -9,6 +9,7 @@ from typing import Any
 
 from telethon import utils
 from telethon.tl import types
+from telethon.tl.tlobject import TLObject
 
 from .models import (
     ChatDetail,
@@ -27,16 +28,60 @@ from .models import (
 class MediaDescriptor:
     item: MediaItem
     message: Any
-    file_name: str
-    content_type: str
-    size_bytes: int | None
+
+    @property
+    def file_name(self) -> str:
+        return self.item.file_name or f"message-{self.item.message_id}"
+
+    @property
+    def content_type(self) -> str:
+        return self.item.mime_type or "application/octet-stream"
+
+    @property
+    def size_bytes(self) -> int | None:
+        return self.item.size_bytes
 
     @property
     def download_media(self) -> Any:
-        media = self.message.media
-        if isinstance(media, types.MessageMediaWebPage):
-            return self.message.photo or self.message.document
-        return media
+        return downloadable_media(self.message)
+
+
+def downloadable_media(message: Any) -> Any | None:
+    """The object `iter_download` can fetch for this message, or None for non-file media.
+
+    Link previews expose their embedded photo/document; geo points, polls, contacts, dice and
+    similar media have nothing to download.
+    """
+    media = getattr(message, "media", None)
+    if media is None:
+        return None
+    if isinstance(media, types.MessageMediaWebPage):
+        return message.photo or message.document
+    if isinstance(media, types.MessageMediaPhoto):
+        return media if isinstance(media.photo, types.Photo) else None
+    if isinstance(media, types.MessageMediaDocument):
+        return media if isinstance(media.document, types.Document) else None
+    if isinstance(media, TLObject):
+        return None
+    return media
+
+
+def safe_file_name(name: str | None, default: str) -> str:
+    """Telegram file names are sender-controlled data: keep the base name, drop control characters."""
+    candidate = (name or "").replace("\\", "/").rsplit("/", 1)[-1]
+    candidate = "".join(char if ord(char) >= 32 and ord(char) != 127 else "_" for char in candidate).strip()
+    if not candidate.strip("._ "):
+        return default
+    return candidate
+
+
+def _media_size(file: Any) -> int | None:
+    # Telethon reports a photo's heaviest size, but downloads its last (largest-dimension) size.
+    photo = getattr(file, "media", None)
+    if isinstance(photo, types.Photo) and photo.sizes:
+        size = utils._photo_size_byte_count(photo.sizes[-1])
+        return int(size) if size else None
+    return getattr(file, "size", None)
 
 
 def safe_telegram_dict(value: Any) -> dict[str, Any]:
@@ -191,16 +236,16 @@ def serialize_chat_summary(dialog: Any) -> ChatSummary:
     )
 
 
-def serialize_chat_detail(entity: Any, *, about: str | None = None) -> ChatDetail:
+def serialize_chat_detail(entity: Any, *, about: str | None = None, participant_count: int | None = None) -> ChatDetail:
+    # Dialog state (unread, archived, last message) is not known from the entity, so it stays null.
     return ChatDetail(
         id=peer_id_as_str(entity),
         title=display_name(entity) or "Unknown",
         username=getattr(entity, "username", None),
         type=infer_peer_type(entity),
-        unread_count=0,
-        archived=False,
-        last_message_at=None,
-        participant_count=getattr(entity, "participants_count", None),
+        participant_count=participant_count
+        if participant_count is not None
+        else getattr(entity, "participants_count", None),
         about=about,
         telegram_raw=safe_telegram_dict(entity),
     )
@@ -252,10 +297,7 @@ def serialize_media_descriptor(
     kind = infer_media_kind(message)
     extension = getattr(file, "ext", None) if file else None
     file_name = getattr(file, "name", None) if file else None
-    final_name = file_name or default_file_name(message, kind, extension)
-    content_type = getattr(file, "mime_type", None) if file else None
-    if not content_type:
-        content_type = "application/octet-stream"
+    final_name = safe_file_name(file_name, default_file_name(message, kind, extension))
 
     media_id = f"{message.id}:{ordinal}"
     item = MediaItem(
@@ -266,24 +308,21 @@ def serialize_media_descriptor(
         mime_type=getattr(file, "mime_type", None) if file else None,
         file_name=final_name,
         extension=extension,
-        size_bytes=getattr(file, "size", None) if file else None,
+        size_bytes=_media_size(file) if file else None,
         width=getattr(file, "width", None) if file else None,
         height=getattr(file, "height", None) if file else None,
         duration_seconds=getattr(file, "duration", None) if file else None,
         access_path=f"/chats/{chat_id}/messages/{anchor_message_id}/media/{media_id}",
         telegram_raw=safe_telegram_dict(getattr(message, "media", None)),
     )
-    return MediaDescriptor(
-        item=item,
-        message=message,
-        file_name=final_name,
-        content_type=content_type,
-        size_bytes=getattr(file, "size", None) if file else None,
-    )
+    return MediaDescriptor(item=item, message=message)
 
 
-def serialize_message_summary(message: Any, *, chat_id: str, include_raw: bool = True) -> MessageSummary:
-    media_count = 1 if getattr(message, "media", None) else 0
+def serialize_message_summary(message: Any, *, chat_id: str | None, include_raw: bool = True) -> MessageSummary:
+    """Serialize one message; `chat_id=None` derives the marked id from the message (global search)."""
+    if chat_id is None:
+        chat_id = peer_id_as_str(getattr(message, "peer_id", None)) or str(getattr(message, "chat_id", ""))
+    media_count = 1 if downloadable_media(message) is not None else 0
     forward_info = serialize_forward_info(getattr(message, "fwd_from", None), include_raw=include_raw)
     return MessageSummary(
         id=str(message.id),
@@ -305,7 +344,7 @@ def serialize_message_summary(message: Any, *, chat_id: str, include_raw: bool =
         grouped_id=str(message.grouped_id) if getattr(message, "grouped_id", None) else None,
         views=getattr(message, "views", None),
         forwards=getattr(message, "forwards", None),
-        has_media=bool(getattr(message, "media", None)),
+        has_media=media_count > 0,
         media_count=media_count,
         telegram_raw=safe_telegram_dict(message) if include_raw else {},
     )
@@ -339,7 +378,7 @@ def build_media_descriptors(
 ) -> list[MediaDescriptor]:
     descriptors: list[MediaDescriptor] = []
     for message in messages:
-        if getattr(message, "media", None) is None:
+        if downloadable_media(message) is None:
             continue
         descriptors.append(
             serialize_media_descriptor(

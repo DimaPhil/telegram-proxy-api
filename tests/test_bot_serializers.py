@@ -38,8 +38,10 @@ def test_chat_mapping_preserves_existing_defaults_and_large_ids() -> None:
     assert chat.title == "Group"
     assert chat.about == "About"
     assert chat.participant_count is None
-    assert chat.unread_count == 0
-    assert chat.archived is False
+    # Dialog state is unknown from getChat, so it is null rather than invented.
+    assert chat.unread_count is None
+    assert chat.archived is None
+    assert chat.type == "supergroup"
     assert (
         serialize_bot_chat(
             {
@@ -133,8 +135,9 @@ def test_media_types_and_priority(kind: str) -> None:
     assert media.duration_seconds == 3
     assert bot_media_object(raw) == raw[kind]
     if kind != "document":
+        # Telegram adds a compatibility `document` (e.g. to every GIF); the specific kind wins.
         raw["document"] = file("document")
-        assert serialize_bot_message(raw).media[0].kind == "document"
+        assert serialize_bot_message(raw).media[0].kind == ("gif" if kind == "animation" else kind)
 
 
 @pytest.mark.parametrize(
@@ -178,6 +181,13 @@ def test_forward_origins(origin: dict[str, Any], peer_id: str | None, name: str 
     assert forward.from_name == name
     assert forward.channel_post == post
     assert forward.telegram_raw["type"] == origin["type"]
+
+
+def test_nested_peers_use_the_telethon_chat_types() -> None:
+    origin = {"type": "chat", "date": 1, "sender_chat": {"id": -5, "type": "group", "title": "G"}}
+    result = serialize_bot_message(message(forward_origin=origin))
+    assert result.forward_info is not None and result.forward_info.from_peer is not None
+    assert result.forward_info.from_peer.type == "chat"
 
 
 def test_sender_chat_and_no_media() -> None:

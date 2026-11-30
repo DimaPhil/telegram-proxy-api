@@ -141,3 +141,23 @@ async def test_authenticate_interactive_sign_in(monkeypatch, tmp_path):
     assert events["phone"] == "+123456789"
     assert events["sign_in"]["code"] == "12345"
     assert events["disconnected"] is True
+
+
+@pytest.mark.parametrize(
+    ("host", "auth", "warned"),
+    [("0.0.0.0", False, True), ("127.0.0.1", False, False), ("::1", False, False), ("0.0.0.0", True, False)],
+)
+def test_main_warns_when_an_open_bind_has_no_auth(monkeypatch, caplog, host, auth, warned):
+    monkeypatch.setattr(
+        main,
+        "get_settings",
+        lambda: Settings(
+            TELEGRAM_API_ID=1, TELEGRAM_API_HASH="hash", APP_HOST=host, API_AUTH_ENABLED=auth, API_BEARER_TOKEN="t"
+        ),
+    )
+    monkeypatch.setattr(main.uvicorn, "run", lambda *args, **kwargs: None)
+
+    with caplog.at_level("WARNING", logger="telegram_proxy_api.main"):
+        main.main()
+
+    assert ("api_auth_disabled" in caplog.text) is warned

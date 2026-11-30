@@ -107,3 +107,26 @@ class CapabilityUnavailableError(TelegramProxyError):
             status_code=503,
             type="https://telegram-proxy/errors/telegram-capability-unavailable",
         )
+
+
+class BundleTooLargeError(TelegramProxyError):
+    def __init__(self, limit_bytes: int) -> None:
+        super().__init__(
+            title="Media bundle too large",
+            detail=(
+                f"The media exceeds the {limit_bytes // (1024 * 1024)} MiB bundle limit "
+                "(TELEGRAM_BUNDLE_MAX_BYTES). Download the items individually."
+            ),
+            status_code=413,
+            type="https://telegram-proxy/errors/bundle-too-large",
+        )
+
+
+class TelegramConnectionError(TelegramProxyError):
+    def __init__(self) -> None:
+        super().__init__(
+            title="Telegram connection unavailable",
+            detail="The connection to Telegram failed or timed out. Retry after the service reconnects.",
+            status_code=503,
+            type="https://telegram-proxy/errors/telegram-connection",
+        )

@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .bot_client import BotApiError
 from .models import ChatDetail, ForwardInfo, MediaItem, MessageDetail, PeerRef
+from .serializers import safe_file_name
 
 
 class _Payload(BaseModel):
@@ -74,15 +75,18 @@ class _Message(_Payload):
     forwards: int | None = Field(default=None, ge=0)
 
 
+# Specific kinds first: Telegram sends GIFs as both `animation` and a compatibility `document`.
 _MEDIA_ORDER = (
-    "document",
-    "video",
     "animation",
+    "video",
     "audio",
     "voice",
     "video_note",
     "sticker",
+    "document",
 )
+# Bot API chat types mapped to the names the Telethon provider uses.
+_CHAT_TYPES = {"private": "user", "group": "chat"}
 _DEFAULT_MEDIA: dict[str, tuple[str, str]] = {
     "photo": (".jpg", "image/jpeg"),
     "video": (".mp4", "video/mp4"),
@@ -120,7 +124,7 @@ def _peer(peer: _Peer | None) -> PeerRef | None:
         id=str(peer.id),
         display_name=_name(peer),
         username=peer.username,
-        type=peer.type or ("bot" if peer.is_bot else "user"),
+        type=_CHAT_TYPES.get(peer.type, peer.type) if peer.type else ("bot" if peer.is_bot else "user"),
     )
 
 
@@ -135,7 +139,7 @@ def serialize_bot_chat(raw: dict[str, Any]) -> ChatDetail:
             id=str(chat.id),
             title=_name(chat),
             username=chat.username,
-            type=chat.type,
+            type=_CHAT_TYPES.get(chat.type, chat.type),
             about=chat.description or chat.bio,
             telegram_raw=_public_raw(raw),
         )
@@ -186,10 +190,9 @@ def _media(raw: dict[str, Any], message: _Message) -> list[MediaItem]:
     kind, value, file = selected
     extension, default_mime = _DEFAULT_MEDIA.get(kind, ("", "application/octet-stream"))
     # Telegram filenames are data, never paths or control characters in headers.
-    filename = (file.file_name or "").replace("\\", "/").rsplit("/", 1)[-1]
-    filename = "".join(char if ord(char) >= 32 and ord(char) != 127 else "_" for char in filename)
-    if not filename.strip(". "):
-        filename = f"message-{message.message_id}-{'gif' if kind == 'animation' else kind}{extension}"
+    filename = safe_file_name(
+        file.file_name, f"message-{message.message_id}-{'gif' if kind == 'animation' else kind}{extension}"
+    )
     final_extension = PurePosixPath(filename).suffix or None
     media_id = f"{message.message_id}:0"
     return [

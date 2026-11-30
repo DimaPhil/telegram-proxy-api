@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import os
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
 from telethon.tl import types
 
-from telegram_proxy_api.config import Settings
+from telegram_proxy_api.config import Settings, get_settings
 
 
 def make_raw_dict(**values):
@@ -148,6 +149,21 @@ def make_media(
     return media, file
 
 
+_SETTINGS_PREFIXES = ("TELEGRAM_", "API_", "APP_", "MAX_", "LOG_LEVEL", "PORT")
+
+
+@pytest.fixture(autouse=True)
+def isolated_settings_environment(monkeypatch, tmp_path):
+    """Unit tests never read the developer's .env or exported service variables."""
+    for name in list(os.environ):
+        if name.upper().startswith(_SETTINGS_PREFIXES):
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setitem(Settings.model_config, "env_file", None)
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
 @pytest.fixture
 def settings(tmp_path):
     return Settings(
@@ -156,4 +172,5 @@ def settings(tmp_path):
         TELEGRAM_SESSION_DIR=tmp_path / "telegram",
         TELEGRAM_SESSION_NAME="telegram_proxy_test",
         TELEGRAM_MIN_REQUEST_INTERVAL=0,
+        TELEGRAM_RECONNECT_INTERVAL=0,
     )

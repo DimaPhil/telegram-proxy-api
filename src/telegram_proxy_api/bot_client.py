@@ -30,6 +30,23 @@ class _TokenRedactor(logging.Filter):
         return True
 
 
+def validate_bot_api_base_url(base_url: str) -> None:
+    """One rule set for configuration and the client: an HTTP(S) origin, HTTPS unless loopback."""
+    url = urlsplit(base_url)
+    if (
+        url.scheme not in {"https", "http"}
+        or not url.hostname
+        or url.username is not None
+        or url.password is not None
+        or url.query
+        or url.fragment
+        or any(ord(character) < 32 or ord(character) == 127 for character in base_url)
+    ):
+        raise ValueError("Bot API base URL must be an HTTP(S) origin without credentials, query or fragment")
+    if url.scheme == "http" and url.hostname not in {"localhost", "127.0.0.1", "::1"}:
+        raise ValueError("Bot API base URL requires HTTPS except on localhost")
+
+
 class BotApiError(TelegramProxyError):
     def __init__(
         self,
@@ -41,8 +58,10 @@ class BotApiError(TelegramProxyError):
         self.reason = reason
         self.retry_after = retry_after
         self.migrate_to_chat_id = migrate_to_chat_id
-        self.fallback_allowed = reason in {"unavailable", "invalid-response", "not-found", "file-too-large"}
-        status = {"auth-required": 503, "rate-limited": 429, "not-found": 404, "bad-request": 400}.get(reason, 502)
+        self.fallback_allowed = reason in {"unavailable", "invalid-response", "not-found", "file-too-large", "conflict"}
+        status = {"auth-required": 503, "rate-limited": 429, "not-found": 404, "bad-request": 400, "conflict": 503}.get(
+            reason, 502
+        )
         super().__init__(
             title="Telegram Bot API error",
             detail={
@@ -51,6 +70,7 @@ class BotApiError(TelegramProxyError):
                 "not-found": "The bot cannot access this resource.",
                 "bad-request": "Telegram rejected the bot request.",
                 "file-too-large": "The file exceeds the Bot API download limit.",
+                "conflict": "Another process is polling this bot (getUpdates conflict); run one poller.",
                 "invalid-response": "Telegram returned an invalid Bot API response.",
             }.get(reason, "The Telegram Bot API is unavailable."),
             status_code=status,
@@ -100,16 +120,7 @@ class BotApiClient:
         request_timeout: float = 10,
         client: httpx.AsyncClient | None = None,
     ) -> None:
-        parsed = urlsplit(base_url)
-        if (
-            parsed.scheme not in {"https", "http"}
-            or not parsed.netloc
-            or parsed.query
-            or parsed.fragment
-            or parsed.username is not None
-            or any(ord(character) < 32 or ord(character) == 127 for character in base_url)
-        ):
-            raise ValueError("Invalid Bot API base URL")
+        validate_bot_api_base_url(base_url)
         if (
             not token
             or any(character in token for character in "/?#\\")
@@ -189,6 +200,8 @@ class BotApiClient:
             raise BotApiError("rate-limited", retry_after=retry)
         if isinstance(code, int) and code >= 500:
             raise BotApiError("unavailable")
+        if code == 409:
+            raise BotApiError("conflict")
         migration = parameters.get("migrate_to_chat_id")
         if method == "getChat" and isinstance(migration, int) and not isinstance(migration, bool):
             raise BotApiError("bad-request", migrate_to_chat_id=migration)
@@ -294,11 +307,3 @@ class BotApiClient:
             raise BotApiError("unavailable")
 
         return BotFileStream(response)
-
-    async def stream_file(self, file_path: str) -> AsyncIterator[bytes]:
-        chunks = await self.open_file(file_path)
-        try:
-            async for chunk in chunks:
-                yield chunk
-        finally:
-            await chunks.aclose()

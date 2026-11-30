@@ -10,15 +10,27 @@ from urllib.parse import urlsplit, urlunsplit
 from .errors import CliError
 
 
+def validate_token(token: str) -> str:
+    """Reject tokens HTTP headers cannot carry; never include the token in the error."""
+    if any(not 33 <= ord(char) <= 126 for char in token):
+        raise CliError("API bearer token contains invalid characters.")
+    return token
+
+
 @dataclass(frozen=True)
 class Credentials:
     base_url: str
     token: str
 
+    def __post_init__(self) -> None:
+        # Every load, save, login and environment override constructs Credentials.
+        validate_token(self.token)
+
 
 def normalize_url(value: str) -> str:
+    value = value.strip()
     try:
-        parsed = urlsplit(value.strip())
+        parsed = urlsplit(value)
         _ = parsed.port
     except ValueError:
         raise CliError("Invalid API base URL.") from None

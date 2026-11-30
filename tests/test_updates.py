@@ -153,6 +153,7 @@ async def test_sse_frames_end_when_the_subscription_overflows():
     hub.publish(event(message_id=1))
     hub.publish(event(message_id=2))
 
+    assert await asyncio.wait_for(anext(frames), 1) == b'event: closed\ndata: {"reason": "overflow"}\n\n'
     with pytest.raises(StopAsyncIteration):
         await asyncio.wait_for(anext(frames), 1)
     assert hub.subscriber_count == 0

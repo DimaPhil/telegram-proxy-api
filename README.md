@@ -28,7 +28,7 @@ tg messages search --query "meeting"
 tg operations list
 ```
 
-The installer verifies the CLI wheel checksum, installs into an isolated environment under `~/.local/share/tg`, and links `~/.local/bin/tg`. Put `~/.local/bin` on PATH. It installs the bundled skill globally and shell completions; unrelated existing files are preserved. Use `--version X.Y.Z` to install an exact release. `tg login` prompts for the API bearer token without echo; this is separate from Telegram account authentication. For automation, use `TG_API_URL` and `TG_API_TOKEN` or `--token-stdin`. Credentials are stored with mode 0600 and bound to one API URL. See [CLI documentation](cli/README.md).
+The installer verifies the CLI wheel checksum, installs into an isolated environment under `~/.local/share/tg`, and links `~/.local/bin/tg`. Put `~/.local/bin` on PATH. It installs the bundled skill globally and shell completions; unrelated existing files are preserved. Use `--version X.Y.Z` to install an exact release; releases published before the installer verified `requirements.lock` must be installed with the `install-tg.py` attached to that release. `tg login` prompts for the API bearer token without echo; this is separate from Telegram account authentication. For automation, use `TG_API_URL` and `TG_API_TOKEN` or `--token-stdin`. Credentials are stored with mode 0600 and bound to one API URL. See [CLI documentation](cli/README.md).
 
 ## Provider routing and rollout
 
@@ -47,9 +47,9 @@ Generate the cache key locally and transfer it directly to your secret manager:
 python3 -c 'import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())'
 ```
 
-Messages expire after `TELEGRAM_BOT_RETENTION_DAYS` (default 30, range 1–365). Connection edits/disable and missed-update windows clear cached messages. Every record is authenticated/encrypted with AES-GCM and indexed with opaque HMAC keys. A failed poll disables cached reads until catch-up completes; 401 and 429 never fall back to evade authentication or cooldowns. Only one process may own the bot poller and Telethon session. Keep the cache on the persistent service volume. Key rotation means disabling Bot mode and deleting only the disposable Bot cache before starting with a new key; preserve the Telethon session.
+Messages expire after `TELEGRAM_BOT_RETENTION_DAYS` (default 30, range 1–365). Connection edits/disable and missed-update windows clear cached messages. Every record is authenticated/encrypted with AES-GCM and indexed with opaque HMAC keys. A failed poll disables cached reads until catch-up completes; 401 and 429 never fall back to evade authentication or cooldowns. A bot error about one chat (not found, bad request, file too large) affects only that request; authentication, rate limits, transport failures and a `getUpdates` conflict (another poller) degrade the provider. A gap of a day or more since the last successful poll was sent, including a host suspended mid-poll, clears cached messages before they can be served. A malformed update is skipped instead of blocking polling, and clears cached messages because it might have been a deletion; a local cache failure instead rolls back the whole batch and keeps its cursor. Only one process may own the bot poller and Telethon session. Keep the cache on the persistent service volume. Key rotation means disabling Bot mode and deleting only the disposable Bot cache before starting with a new key; preserve the Telethon session.
 
-JSON responses include `meta.provider` and `meta.fallback_used`; downloads include `X-Telegram-Provider` and `X-Telegram-Fallback`. Health retains its HTTP 200 response and reports degraded providers in its body. Enable `API_AUTH_ENABLED=true` with a strong token on any non-local deployment.
+JSON responses include `meta.provider` and `meta.fallback_used`; downloads include `X-Telegram-Provider` and `X-Telegram-Fallback`. Health retains its HTTP 200 response and reports degraded providers in its body; `telegram_connected` and `telethon.healthy` describe the personal session only, and the Compose healthcheck marks the container unhealthy when Telethon is down. Every error is a problem JSON (`type`, `title`, `status`, `detail`) and every operation declares its 4xx/5xx problem responses in the OpenAPI document. Enable `API_AUTH_ENABLED=true` with a strong token on any non-local deployment.
 
 ## Quick Start
 
@@ -72,7 +72,7 @@ docker compose --profile auth run --rm telegram-auth
 docker compose up -d telegram-proxy
 ```
 
-The API will be available at [http://localhost:4040](http://localhost:4040) by default. Set `PORT` to change it; the app also still accepts `APP_PORT` for compatibility. Compose publishes the port on `127.0.0.1` only, because Docker's port rules bypass host firewalls such as ufw; expose it to other machines through a reverse proxy or `tailscale serve`.
+The API will be available at [http://localhost:4040](http://localhost:4040) by default. Set `PORT` to change it; the app also still accepts `APP_PORT` for compatibility. Compose publishes the port on `127.0.0.1` only, because Docker's port rules bypass host firewalls such as ufw; expose it to other machines through a reverse proxy or `tailscale serve`. Compose rotates container logs (3 × 10 MB).
 
 ## Manual Authentication Without Docker
 
@@ -82,12 +82,14 @@ make auth
 make run
 ```
 
-The auth CLI stores the Telethon SQLite session under `TELEGRAM_SESSION_DIR/TELEGRAM_SESSION_NAME.session`.
-For local development, `.env.example` uses `./data/telegram` so `make auth` writes to a project-local directory instead of a root-owned path.
+The auth CLI stores the Telethon SQLite session under `TELEGRAM_SESSION_DIR/TELEGRAM_SESSION_NAME.session` with mode 0600, because it holds the account's authorization key. `TELEGRAM_SESSION_STRING` is imported only when that file does not exist yet; delete the file to re-import a new string.
+For local development, `.env.example` uses `./data/telegram` so `make auth` writes to a project-local directory instead of a root-owned path. Outside Docker the server binds `APP_HOST=127.0.0.1` by default and logs a warning when it listens on another interface without API authentication; FastAPI's `/docs`, `/redoc` and `/openapi.json` are disabled whenever authentication is on (the authenticated `/schema/openapi.json` remains).
 
 ## Important Session Rule
 
 Only one long-lived service instance should own a Telegram session for a given account. Running the same session from multiple hosts or containers risks `AUTH_KEY_DUPLICATED`, which invalidates the session.
+
+Telethon retries a dropped connection `TELEGRAM_CONNECTION_RETRIES` times and then gives up; a supervisor checks the connection every `TELEGRAM_RECONNECT_INTERVAL` seconds (default 5, `0` disables) and reconnects with backoff, and in Bot modes it also retries a Telethon start that failed at boot. Open update streams are closed with reason `telegram-disconnected` so clients re-sync. Each reconnect fully disconnects first and re-checks the session with an authorized request. A missing session or one Telegram rejects (revoked, expired, deactivated, used elsewhere, lost auth key) returns 503 `telegram-auth-required`, closes update streams with reason `telegram-auth-required` and stops the supervisor until `telegram-proxy-auth` and a restart.
 
 ## Request Pacing
 
@@ -103,9 +105,10 @@ Telegram publishes no request limits for user accounts, so the service applies c
 | `TELEGRAM_JOIN_LIMIT` / `TELEGRAM_JOIN_WINDOW` | `20` / `3600` | New channel joins per rolling window. |
 | `TELEGRAM_LATEST_NONMEMBER_TTL` | `600` | Seconds a peer that broke a batched `chats/latest` request is skipped (`0` disables). |
 | `TELEGRAM_RECEIVE_UPDATES` | `true` | Receive passive updates for `/updates/stream`; `false` makes the stream return 503. |
-| `TELEGRAM_UPDATES_QUEUE_LIMIT` / `TELEGRAM_UPDATES_PING_INTERVAL` | `1000` / `15` | Per-stream backlog before the stream is closed; seconds between `: ping` comments. |
+| `TELEGRAM_UPDATES_QUEUE_LIMIT` / `TELEGRAM_UPDATES_PING_INTERVAL` | `1000` / `15` | Per-stream backlog before the stream is closed; seconds between `: ping` comments (at most 45, below the CLI's read timeout). |
+| `TELEGRAM_BUNDLE_MAX_BYTES` | `268435456` | Largest media ZIP bundle; larger albums return 413 `bundle-too-large`. |
 
-Usernames already in the session database never reach Telegram. A username that is not cached is resolved only by endpoints that explicitly allow it (`/resolve`, `from_user`, common chats); other endpoints return 404 and ask for the numeric ID. An exhausted local budget returns 429 with `Retry-After` and type `local-rate-limit` without contacting Telegram. Telegram flood waits of every kind return 429 with `Retry-After`; a frozen account returns 403 with type `account-frozen`.
+Chat ids in every response are marked ids (`-100…` for channels and supergroups), the format `/resolve` returns; bare positive ids are still accepted as input and tried as a user, then as a channel. Unknown numeric ids are 404 and never guessed to be basic groups. Usernames already in the session database never reach Telegram. A username that is not cached is resolved only by endpoints that explicitly allow it (`/resolve`, `from_user`, common chats); other endpoints return 404 and ask for the numeric ID. An exhausted local budget returns 429 with `Retry-After` and type `local-rate-limit` without contacting Telegram. Telegram flood waits of every kind return 429 with `Retry-After`; a frozen account returns 403 with type `account-frozen`.
 
 ## API Surface
 
@@ -133,23 +136,25 @@ Usernames already in the session database never reach Telegram. A username that 
 Chat ids are the marked ids `/resolve` returns (`-100…` for channels and supergroups).
 
 - `POST /chats/{chat_id}/join` joins a public channel or public supergroup, then mutes and archives it, returning `{chat_id, already_member, muted, archived}`. It is idempotent: an existing membership is reported with its current mute/archive state and never changed. Mute/archive failures only show up as `false`. Users and basic groups are 400; private, invite-only, approval-gated or banned chats are 403 `not-joinable`; flood waits and the local join budget are 429.
-- `GET /chats/latest?chat_ids=…` (1–100 distinct ids, request order kept) returns `{chat_id, member, top_message_id}` per id using one Telegram request for all member chats. Chats the account has not joined or never saw report `member: false` without extra requests.
-- `GET /updates/stream?chat_ids=…` (1–500 ids) sends `event: ready` once subscribed, `event: message` with `{chat_id, message_id, grouped_id, date}` for each new message in a requested chat, and a `: ping` comment every 15 s. Edits, deletions, service messages and unrequested chats are never sent. A stream that falls too far behind is closed; reconnect and re-sync with `chats/latest`. Delivery is best-effort: Telegram may throttle passive updates for some channels, so keep polling `chats/latest` as a fallback.
+- `GET /chats/latest?chat_ids=…` (1–100 distinct ids, request order kept) returns `{chat_id, member, status, top_message_id}` per id using one Telegram request for all member chats. `status` is `member`, `not_member` (left or not joined), `unknown` (not in the session, never costs a request) or `skipped` (Telegram rejected this peer recently; retried after `TELEGRAM_LATEST_NONMEMBER_TTL`). Only errors that name a peer are bisected; any other failure is returned as an error.
+- `GET /updates/stream?chat_ids=…` (1–500 ids) sends `event: ready` once subscribed, `event: message` with `{chat_id, message_id, grouped_id, date}` for each new message in a requested chat, and a `: ping` comment every 15 s. Edits, deletions, service messages and unrequested chats are never sent. When the server ends a stream (overflow, shutdown, Telegram disconnect, rejected session) it first sends `event: closed` with `{reason}`; reconnect and re-sync with `chats/latest`. Delivery is best-effort: Telegram may throttle passive updates for some channels, so keep polling `chats/latest` as a fallback.
 
 ## History Filters
 
 - `messages` and `messages/search` accept `from_user`, `since` (inclusive), `until` (exclusive) and `before_id`; naive times are UTC. `query` is optional on search when `from_user` is set, and `from_user` on search requires `chat_id`.
 - Filtered queries use cursor pagination: pass `meta.next_before_id` as `before_id` until it is null; `page` must stay 1. Unfiltered queries keep page pagination and also return the cursor.
-- Groups filter senders on Telegram's side. Telegram ignores sender filters in private chats, so those are read newest-first and filtered locally, stopping at `since`.
+- Groups filter senders on Telegram's side. Telegram ignores sender filters in private chats, so those are read newest-first and filtered locally, stopping at `since` or after a bounded window (2,000 messages); a page may then hold fewer items with `next_before_id` set, so keep paging while it is set. `from_user=me` works in private chats.
+- Search without `chat_id` is global: each hit carries its own `chat_id`, and pages are served from one scan of at most 1,000 results (`page * page_size <= 1000`).
 - `include_raw=false` omits `telegram_raw` from message summaries and their forward headers.
 - `users/{user_id}/common-chats` lists groups and channels both accounts belong to; it excludes the private chat and chats either side has left.
 
 ## Media Download Semantics
 
-- `GET /.../media` returns a manifest of downloadable media items.
+- `GET /.../media` returns a manifest of downloadable media items. Link previews without a file, locations, polls, contacts and similar media have nothing to download and are not listed (`has_media` is false).
 - `include_album=true` collects sibling messages that share the same Telegram `grouped_id`.
-- `GET /.../media/{media_id}` streams a single file with binary headers.
-- `GET /.../media/bundle` returns a ZIP archive containing every file plus `manifest.json`.
+- `GET /.../media/{media_id}` streams a single file with binary headers. The first chunk is fetched before headers are sent, so flood waits and connection failures are proper 429/503 responses.
+- `GET /.../media/bundle` returns an uncompressed ZIP archive containing every file plus `manifest.json`, whose entries add `archive_name`. File names are reduced to safe base names. The archive is spooled to disk before sending; bundles whose archive (media plus manifest and ZIP headers) exceeds `TELEGRAM_BUNDLE_MAX_BYTES` return 413.
+- `GET /chats/{chat_id}` returns entity metadata with `about` and the member count; dialog state (`unread_count`, `archived`, `last_message_at`) is null there, use `chats` for it.
 - `GET /chats/{chat_id}/photo` returns the chat's small profile photo (normally `image/jpeg`) with the same binary headers, or 404 when the chat has no photo. It always uses Telethon.
 
 ## Development

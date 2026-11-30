@@ -1,18 +1,17 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import json
 import logging
 import math
 import re
+import tempfile
 import time
 import zipfile
-from collections import deque
-from contextlib import asynccontextmanager
+from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, AsyncIterator, Callable, Generic, Literal, TypeVar
+from typing import IO, Any, AsyncGenerator, AsyncIterator, Callable, Generic, Literal, TypeVar
 
 from telethon import TelegramClient, events, utils
 from telethon import errors as tg_errors
@@ -22,25 +21,30 @@ from telethon.errors import (
     ChannelPrivateError,
     ChannelPublicGroupNaError,
     ChannelsTooMuchError,
+    ChatForbiddenError,
+    ChatIdInvalidError,
     FloodError,
     FrozenMethodInvalidError,
     FrozenParticipantMissingError,
     InviteHashExpiredError,
     InviteHashInvalidError,
     InviteRequestSentError,
+    PeerIdInvalidError,
     RPCError,
     UserAlreadyParticipantError,
     UserBannedInChannelError,
+    UserIdInvalidError,
     UsernameInvalidError,
     UsernameNotOccupiedError,
 )
 from telethon.sessions import SQLiteSession
 from telethon.tl import types
 from telethon.tl.functions.account import UpdateNotifySettingsRequest
-from telethon.tl.functions.channels import GetChannelsRequest, JoinChannelRequest
+from telethon.tl.functions.channels import GetChannelsRequest, GetFullChannelRequest, JoinChannelRequest
 from telethon.tl.functions.contacts import GetContactsRequest
 from telethon.tl.functions.folders import EditPeerFoldersRequest
-from telethon.tl.functions.messages import GetCommonChatsRequest, GetPeerDialogsRequest
+from telethon.tl.functions.messages import GetCommonChatsRequest, GetFullChatRequest, GetPeerDialogsRequest
+from telethon.tl.functions.users import GetFullUserRequest, GetUsersRequest
 
 from .bot_client import BotApiClient, BotApiError, BotFileStream
 from .bot_serializers import bot_media_object, serialize_bot_chat, serialize_bot_message
@@ -49,11 +53,13 @@ from .config import Settings
 from .errors import (
     AuthenticationRequiredError,
     BadRequestError,
+    BundleTooLargeError,
     CapabilityUnavailableError,
     LocalRateLimitError,
     NotJoinableError,
     ResourceNotFoundError,
     TelegramAccountFrozenError,
+    TelegramConnectionError,
     TelegramFloodWaitError,
     TelegramProxyError,
 )
@@ -74,6 +80,7 @@ from .models import (
     ResponseMeta,
     TelethonHealth,
 )
+from .pacing import ExpiringKeys, RequestPacer, SlidingWindowBudget
 from .serializers import (
     MediaDescriptor,
     build_media_descriptors,
@@ -85,7 +92,7 @@ from .serializers import (
     serialize_resolve_result,
     unique_archive_name,
 )
-from .session import normalize_string_session
+from .session import normalize_string_session, open_private_session
 from .updates import UpdateHub, message_event
 
 _INTEGER_REF = re.compile(r"^-?\d+$")
@@ -94,6 +101,28 @@ _COMMON_CHATS_BATCH = 100
 _INPUT_PEER_TYPES = (types.InputPeerUser, types.InputPeerSelf, types.InputPeerChat, types.InputPeerChannel)
 _UNRESOLVABLE_CACHE_LIMIT = 1000
 _ARCHIVE_FOLDER_ID = 1
+# Global search has no cursor; pages are sliced from one bounded scan.
+_GLOBAL_SEARCH_WINDOW = 1000
+# Sender-filtered private chats are filtered locally; bound the history scanned per request.
+_LOCAL_FILTER_SCAN_LIMIT = 2000
+_SESSION_REJECTED_DETAIL = (
+    "Telegram session is missing or was rejected (revoked, expired or deactivated). "
+    "Run telegram-proxy-auth and restart the service."
+)
+_DIALOGS_PER_REQUEST = 100
+_DIALOGS_CACHE_TTL = 30.0
+_DOWNLOAD_SPOOL_BYTES = 8 * 1024 * 1024
+_BUNDLE_READ_CHUNK = 256 * 1024
+# Telegram errors that blame one peer of a batched request rather than the whole request.
+_PEER_ERRORS = (
+    ChannelPrivateError,
+    ChannelInvalidError,
+    ChannelPublicGroupNaError,
+    ChatForbiddenError,
+    ChatIdInvalidError,
+    PeerIdInvalidError,
+    UserIdInvalidError,
+)
 # Telegram's "muted forever": the largest 32-bit timestamp.
 _MUTE_FOREVER = datetime.fromtimestamp(2**31 - 1, UTC)
 logger = logging.getLogger(__name__)
@@ -110,9 +139,7 @@ class _AlreadyParticipant(Exception):
 async def _reject_bad_peers(awaitable: Any) -> Any:
     try:
         return await awaitable
-    except (tg_errors.BadRequestError, tg_errors.ForbiddenError) as exc:
-        if isinstance(exc, FrozenParticipantMissingError):
-            raise
+    except _PEER_ERRORS as exc:
         raise _PeerBatchRejected(type(exc).__name__) from exc
 
 
@@ -140,45 +167,6 @@ def _is_public(channel: Any) -> bool:
     )
 
 
-class _RequestPacer:
-    """Bound concurrent Telegram operations and space out their starts."""
-
-    def __init__(self, max_in_flight: int, min_interval: float) -> None:
-        self._slots = asyncio.Semaphore(max_in_flight)
-        self._min_interval = min_interval
-        self._spacing = asyncio.Lock()
-        self._next_start = 0.0
-
-    @asynccontextmanager
-    async def slot(self) -> AsyncIterator[None]:
-        async with self._slots:
-            async with self._spacing:
-                delay = self._next_start - time.monotonic()
-                if delay > 0:
-                    await asyncio.sleep(delay)
-                self._next_start = time.monotonic() + self._min_interval
-            yield
-
-
-class _SlidingWindowBudget:
-    """Allow at most `limit` events per rolling `window` seconds."""
-
-    def __init__(self, limit: int, window: float) -> None:
-        self._limit = limit
-        self._window = window
-        self._events: deque[float] = deque()
-
-    def reserve(self) -> int:
-        """Record an event and return 0, or return the seconds until one is allowed."""
-        now = time.monotonic()
-        while self._events and now - self._events[0] >= self._window:
-            self._events.popleft()
-        if len(self._events) >= self._limit:
-            return max(1, math.ceil(self._window - (now - self._events[0])))
-        self._events.append(now)
-        return 0
-
-
 @dataclass(slots=True)
 class MediaStream:
     file_name: str
@@ -191,10 +179,60 @@ class MediaStream:
 
 @dataclass(slots=True)
 class MediaBundle:
+    """A finished ZIP spooled to memory or a temporary file; `chunks()` streams and then closes it."""
+
     file_name: str
-    content: bytes
+    file: IO[bytes]
+    size_bytes: int
     provider: Literal["bot_api", "telethon"] = "telethon"
     fallback_used: bool = False
+
+    def chunks(self) -> AsyncIterator[bytes]:
+        return _FileChunks(self.file)
+
+
+class _FileChunks(AsyncIterator[bytes]):
+    """Stream a spooled file; `aclose` releases it even if the response never started."""
+
+    def __init__(self, file: IO[bytes]) -> None:
+        self._file = file
+        self._file.seek(0)
+
+    def __aiter__(self) -> _FileChunks:
+        return self
+
+    async def __anext__(self) -> bytes:
+        chunk = self._file.read(_BUNDLE_READ_CHUNK)
+        if not chunk:
+            self._file.close()
+            raise StopAsyncIteration
+        return chunk
+
+    async def aclose(self) -> None:
+        self._file.close()
+
+
+class _PrefetchedStream(AsyncIterator[bytes]):
+    """Yield an already fetched first chunk, then the rest; `aclose` releases the download permit."""
+
+    def __init__(self, first: bytes, rest: AsyncIterator[bytes]) -> None:
+        self._first: bytes | None = first
+        self._rest = rest
+
+    def __aiter__(self) -> _PrefetchedStream:
+        return self
+
+    async def __anext__(self) -> bytes:
+        if self._first is not None:
+            first, self._first = self._first, None
+            if first:
+                return first
+        return await self._rest.__anext__()
+
+    async def aclose(self) -> None:
+        close = getattr(self._rest, "aclose", None)
+        if close is not None:
+            await close()
 
 
 @dataclass(slots=True)
@@ -263,15 +301,19 @@ class TelethonGateway:
         self._started = False
         self._start_lock = asyncio.Lock()
         self._history_limiter = asyncio.Semaphore(settings.telegram_history_concurrency)
-        self._pacer = _RequestPacer(settings.telegram_max_concurrent_requests, settings.telegram_min_request_interval)
+        self._pacer = RequestPacer(settings.telegram_max_concurrent_requests, settings.telegram_min_request_interval)
         self._download_limiter = asyncio.Semaphore(settings.telegram_download_concurrency)
         self._resolve_lock = asyncio.Lock()
-        self._resolve_budget = _SlidingWindowBudget(settings.telegram_resolve_limit, settings.telegram_resolve_window)
-        self._unresolvable: dict[str, float] = {}
+        self._resolve_budget = SlidingWindowBudget(settings.telegram_resolve_limit, settings.telegram_resolve_window)
+        self._unresolvable = ExpiringKeys(settings.telegram_resolve_negative_ttl, _UNRESOLVABLE_CACHE_LIMIT)
         self._entity_cache: dict[str, Any] = {}
+        self._self_peer: Any | None = None
+        self._dialogs_cache: tuple[float, int, list[Any]] | None = None
         self._join_lock = asyncio.Lock()
-        self._join_budget = _SlidingWindowBudget(settings.telegram_join_limit, settings.telegram_join_window)
-        self._latest_skip: dict[str, float] = {}
+        self._join_budget = SlidingWindowBudget(settings.telegram_join_limit, settings.telegram_join_window)
+        self._latest_skip = ExpiringKeys(settings.telegram_latest_nonmember_ttl, _UNRESOLVABLE_CACHE_LIMIT)
+        # Set when the session is missing or Telegram rejects it (revoked, duplicated); terminal until restart.
+        self.auth_failed = False
         self.updates = UpdateHub(settings.telegram_updates_queue_limit)
 
     @property
@@ -288,19 +330,19 @@ class TelethonGateway:
             try:
                 self.settings.validate_telegram_credentials()
             except ValueError as exc:
-                raise AuthenticationRequiredError(str(exc)) from exc
+                raise self._session_rejected("missing-credentials", str(exc)) from exc
 
-            self.settings.telegram_session_dir.mkdir(parents=True, exist_ok=True)
+            session_string = self.settings.telegram_session_string
             normalize_string_session(
-                self.settings.telegram_session_string,
+                session_string.get_secret_value() if session_string else None,
                 self.settings.session_path,
             )
 
-            session = SQLiteSession(str(self.settings.session_path))
+            session: SQLiteSession = open_private_session(self.settings.session_path)
             self._client = self._client_factory(
                 session,
                 self.settings.telegram_api_id,
-                self.settings.telegram_api_hash,
+                self.settings.telegram_api_hash.get_secret_value(),
                 auto_reconnect=True,
                 connection_retries=self.settings.telegram_connection_retries,
                 retry_delay=self.settings.telegram_retry_delay,
@@ -310,28 +352,70 @@ class TelethonGateway:
                 request_retries=self.settings.telegram_request_retries,
                 timeout=self.settings.telegram_request_timeout,
             )
-            await self.client.connect()
-            if not await self.client.is_user_authorized():
-                await self.client.disconnect()
-                if hasattr(session, "close"):
-                    session.close()
-                raise AuthenticationRequiredError(
-                    "Telegram session is missing or expired. Run telegram-proxy-auth first."
+            try:
+                await self.client.connect()
+                authorized = await self.client.is_user_authorized()
+            except BaseException:
+                await self._close_client()
+                raise
+            if not authorized:
+                await self._close_client()
+                hint = (
+                    " TELEGRAM_SESSION_STRING is only imported when no session file exists; remove "
+                    f"{self.settings.session_file_path} to re-import it."
+                    if session_string
+                    else ""
+                )
+                raise self._session_rejected(
+                    "unauthorized", f"Telegram session is missing or expired. Run telegram-proxy-auth first.{hint}"
                 )
             if self.settings.telegram_receive_updates:
                 self.client.add_event_handler(self._on_new_message, events.NewMessage())
 
+            self.auth_failed = False
             self._started = True
 
-    async def stop(self) -> None:
-        self.updates.close_all()
-        if self._client is not None:
+    async def reconnect(self) -> None:
+        """Re-open a connection that Telethon's own bounded auto-reconnect gave up on.
+
+        A full disconnect first: `connect()` starts new update and keepalive tasks, and Telethon's
+        sender-level give-up leaves the old ones running. The session is then re-checked with a
+        request that needs authorization, since `connect()` alone succeeds for a revoked session.
+        """
+        async with self._start_lock:
+            if self._client is None or not self._started:
+                raise AuthenticationRequiredError("Telegram client has not been started.")
             await self._client.disconnect()
-            session = getattr(self._client, "session", None)
+            await self._translate_errors(self._client.connect())
+            await self._translate_errors(self._client(GetUsersRequest([types.InputUserSelf()])))
+
+    def _session_rejected(self, reason: str, detail: str = _SESSION_REJECTED_DETAIL) -> AuthenticationRequiredError:
+        """Mark the session unusable until restart and end open update streams so monitors exit."""
+        self.auth_failed = True
+        logger.error("telegram_session_rejected reason=%s", reason)
+        self.updates.close_all("telegram-auth-required")
+        return AuthenticationRequiredError(detail)
+
+    async def _close_client(self) -> None:
+        client, self._client = self._client, None
+        if client is None:
+            return
+        try:
+            await client.disconnect()
+        finally:
+            session = getattr(client, "session", None)
             if session is not None and hasattr(session, "close"):
                 session.close()
-        self._client = None
-        self._started = False
+
+    async def stop(self) -> None:
+        async with self._start_lock:
+            self.updates.close_all()
+            try:
+                await self._close_client()
+            finally:
+                self._started = False
+                self._self_peer = None
+                self._dialogs_cache = None
 
     def is_connected(self) -> bool:
         if self._client is None:
@@ -341,17 +425,17 @@ class TelethonGateway:
             return bool(is_connected())
         return False
 
-    def health_status(self) -> HealthStatus:
-        return HealthStatus(
-            status="ok" if self._started and self.is_connected() else "degraded",
-            telegram_connected=self._started and self.is_connected(),
-            session_file=str(self.settings.session_file_path),
-        )
+    @property
+    def started(self) -> bool:
+        return self._started
+
+    def healthy(self) -> bool:
+        return self._started and self.is_connected() and not self.auth_failed
 
     async def get_me(self) -> ContactSummary:
         user = await self._call(self.client.get_me())
-        if user is None:
-            raise AuthenticationRequiredError("Telegram user could not be loaded.")
+        if user is None:  # Telethon returns None instead of raising when the session was revoked.
+            raise self._session_rejected("get-me-unauthorized")
         return serialize_contact(user)
 
     async def list_contacts(
@@ -382,7 +466,7 @@ class TelethonGateway:
         self._validate_page_size(page_size)
         self._validate_page(page)
         limit = page * page_size + 1
-        dialogs = await self._call(self.client.get_dialogs(limit=limit))
+        dialogs = await self._dialogs(limit)
         start = (page - 1) * page_size
         end = start + page_size
         items = [serialize_chat_summary(dialog) for dialog in dialogs[start:end]]
@@ -392,10 +476,42 @@ class TelethonGateway:
             total=len(dialogs) if len(dialogs) < limit else None,
         )
 
+    async def _dialogs(self, limit: int) -> list[Any]:
+        """Dialogs from the top, reused briefly so paging does not refetch every earlier page."""
+        cached = self._dialogs_cache
+        if cached is not None and time.monotonic() - cached[0] < _DIALOGS_CACHE_TTL:
+            _, fetched_limit, dialogs = cached
+            if len(dialogs) >= limit or len(dialogs) < fetched_limit:
+                return dialogs[:limit]
+        # Telegram returns up to 100 dialogs per request, so fetching whole requests costs nothing extra
+        # and lets the next forward pages hit the cache.
+        fetch_limit = math.ceil(limit / _DIALOGS_PER_REQUEST) * _DIALOGS_PER_REQUEST
+        dialogs = list(await self._call(self.client.get_dialogs(limit=fetch_limit)))
+        self._dialogs_cache = (time.monotonic(), fetch_limit, dialogs)
+        return dialogs
+
     async def get_chat(self, chat_ref: str) -> ChatDetail:
         entity = await self._full_entity(await self._resolve_entity(chat_ref))
-        about = getattr(entity, "about", None)
-        return serialize_chat_detail(entity, about=about)
+        about, participant_count = await self._chat_extras(entity)
+        return serialize_chat_detail(entity, about=about, participant_count=participant_count)
+
+    async def _chat_extras(self, entity: Any) -> tuple[str | None, int | None]:
+        """About text and member count live on the full chat/user objects, one extra request."""
+        if isinstance(entity, types.User):
+            full = await self._call(self.client(GetFullUserRequest(utils.get_input_user(entity))))
+            return getattr(getattr(full, "full_user", None), "about", None), None
+        if isinstance(entity, types.Channel):
+            full = await self._call(self.client(GetFullChannelRequest(utils.get_input_channel(entity))))
+        elif isinstance(entity, types.Chat):
+            full = await self._call(self.client(GetFullChatRequest(entity.id)))
+        else:
+            return None, None
+        full_chat = getattr(full, "full_chat", None)
+        count = getattr(full_chat, "participants_count", None)
+        if count is None:
+            participants = getattr(getattr(full_chat, "participants", None), "participants", None)
+            count = len(participants) if participants is not None else None
+        return getattr(full_chat, "about", None), count
 
     async def download_chat_photo(self, chat_ref: str) -> ChatPhoto:
         input_entity = await self._resolve_entity(chat_ref)
@@ -466,57 +582,82 @@ class TelethonGateway:
         self,
         entity: Any,
         *,
-        chat_id: str,
+        chat_id: str | None,
         search: str | None,
         page: int,
         page_size: int,
         filters: MessageFilter,
         include_raw: bool,
     ) -> tuple[list[MessageSummary], int | None]:
-        if filters.active and page != 1:
-            raise BadRequestError("Filtered queries paginate with before_id; page must be 1")
-        if entity is None and (filters.from_user is not None or filters.before_id is not None):
+        """Query history or search. `entity=None` is a global search, whose hits carry their own chat id."""
+        global_search = entity is None
+        if global_search and (filters.from_user is not None or filters.before_id is not None):
             raise BadRequestError("from_user and before_id require chat_id")
+        if global_search and page * page_size > _GLOBAL_SEARCH_WINDOW:
+            raise BadRequestError(
+                f"Global search pages reach at most {_GLOBAL_SEARCH_WINDOW} results; narrow the query or add chat_id"
+            )
+        if not global_search and filters.active and page != 1:
+            raise BadRequestError("Filtered queries paginate with before_id; page must be 1")
         sender = (
             await self._resolve_entity(filters.from_user, allow_remote_lookup=True)
             if filters.from_user is not None
             else None
         )
         # Telegram ignores from_id in private chats and Telethon then drops other senders before its
-        # range checks, so a sender-filtered private chat could scan its whole history past `since`.
+        # range checks, so private chats filter locally over a bounded window and return a cursor.
         local_sender_id = utils.get_peer_id(sender) if sender is not None and self._is_private(entity) else None
         server_sender = sender if local_sender_id is None else None
-        since = filters.since
+        since, until = filters.since, filters.until
+        # SearchGlobalRequest has no add_offset, so global pages are sliced locally.
+        skip = (page - 1) * page_size if global_search else 0
+        if local_sender_id is not None:
+            limit: int | None = _LOCAL_FILTER_SCAN_LIMIT
+        elif until is not None:
+            # Telegram can return messages at the `until` boundary; they are dropped below and must not
+            # use up the limit. The loop stops as soon as the page is full.
+            limit = None
+        else:
+            limit = skip + page_size + 1
 
-        async def collect() -> list[Any]:
+        async def collect() -> tuple[list[Any], int | None]:
             found: list[Any] = []
+            scanned = 0
+            last_id: int | None = None
             async for message in self.client.iter_messages(
                 entity,
-                limit=None if local_sender_id is not None else page_size + 1,
-                offset_date=filters.until,
+                limit=limit,
+                offset_date=until,
                 offset_id=filters.before_id or 0,
-                add_offset=(page - 1) * page_size,
+                add_offset=0 if global_search else (page - 1) * page_size,
                 search=search,
                 from_user=server_sender,
                 wait_time=self.settings.telegram_history_wait_time,
             ):
+                scanned += 1
+                last_id = int(message.id)
                 date = getattr(message, "date", None)
                 if since is not None and date is not None and date < since:
-                    break
+                    return found, None
+                if until is not None and date is not None and date >= until:
+                    continue
                 if local_sender_id is not None and getattr(message, "sender_id", None) != local_sender_id:
                     continue
                 found.append(message)
-                if len(found) > page_size:
+                if len(found) > skip + page_size:
                     break
-            return found
+            exhausted_window = local_sender_id is not None and scanned >= _LOCAL_FILTER_SCAN_LIMIT
+            return found, last_id if exhausted_window and len(found) <= page_size else None
 
-        messages = await self._history_call(collect())
+        found, scan_cursor = await self._history_call(collect())
+        messages = found[skip:]
         items = [
             serialize_message_summary(message, chat_id=chat_id, include_raw=include_raw)
             for message in messages[:page_size]
         ]
-        has_more = len(messages) > page_size and entity is not None
-        return items, int(messages[page_size - 1].id) if has_more else None
+        if len(messages) > page_size and not global_search:
+            return items, int(messages[page_size - 1].id)
+        return items, scan_cursor
 
     @staticmethod
     def _is_private(entity: Any) -> bool:
@@ -594,7 +735,7 @@ class TelethonGateway:
         self._validate_page_size(page_size)
         self._validate_page(page)
         entity = await self._resolve_entity(chat_ref) if chat_ref else None
-        chat_id = self._entity_key(chat_ref, entity) if chat_ref else "global"
+        chat_id = self._entity_key(chat_ref, entity) if chat_ref else None
         items, next_before_id = await self._query_messages(
             entity,
             chat_id=chat_id,
@@ -614,6 +755,16 @@ class TelethonGateway:
         payload = message_event(getattr(event, "message", None))
         if payload is not None:
             self.updates.publish(payload)
+
+    def knows_peer(self, peer_ref: str) -> bool:
+        """Whether the session database already holds this peer (no network)."""
+        if peer_ref in self._entity_cache:
+            return True
+        if self._is_numeric_reference(peer_ref):
+            return any(
+                self._session_input_entity(candidate) is not None for candidate in self._lookup_candidates(peer_ref)
+            )
+        return self._session_input_entity(peer_ref.strip()) is not None
 
     def updates_hub(self) -> UpdateHub:
         if not self.settings.telegram_receive_updates:
@@ -655,7 +806,8 @@ class TelethonGateway:
             except _AlreadyParticipant:
                 return await self._existing_membership(chat_id, peer)
         logger.info("telegram_chat_joined chat_id=%s", chat_id)
-        self._latest_skip.pop(chat_id, None)
+        self._latest_skip.discard(chat_id)
+        self._dialogs_cache = None
         muted = await self._best_effort(
             "mute",
             UpdateNotifySettingsRequest(
@@ -671,7 +823,7 @@ class TelethonGateway:
 
     async def _existing_membership(self, chat_id: str, peer: Any) -> ChatJoinResult:
         # Chats the owner joined themselves keep their notification and folder settings.
-        self._latest_skip.pop(chat_id, None)
+        self._latest_skip.discard(chat_id)
         result = await self._call(self.client(GetPeerDialogsRequest(peers=[types.InputDialogPeer(peer=peer)])))
         dialog = next((item for item in getattr(result, "dialogs", []) if isinstance(item, types.Dialog)), None)
         mute_until = getattr(getattr(dialog, "notify_settings", None), "mute_until", None)
@@ -690,22 +842,34 @@ class TelethonGateway:
 
     async def latest_messages(self, chat_ids: list[str]) -> list[ChatLatest]:
         """Top message ids for member chats in one GetPeerDialogs request; never resolves unknown peers."""
-        now = time.monotonic()
         batch: list[tuple[str, Any]] = []
+        status: dict[str, Literal["member", "not_member", "unknown", "skipped"]] = {}
         for chat_id in chat_ids:
-            skip_until = self._latest_skip.get(chat_id)
-            if skip_until is not None:
-                if skip_until > now:
-                    continue
-                del self._latest_skip[chat_id]
+            if chat_id in self._latest_skip:
+                status[chat_id] = "skipped"
+                continue
             peer = self._session_peer(chat_id)
-            if peer is not None:
+            if peer is None:
+                status[chat_id] = "unknown"
+            else:
+                status[chat_id] = "not_member"
                 batch.append((chat_id, peer))
         tops: dict[str, int] = {}
+        rejected: set[str] = set()
         if batch:
-            await self._collect_top_messages(batch, tops)
+            await self._collect_top_messages(batch, tops, rejected)
+        for chat_id, _ in batch:
+            if chat_id in tops:
+                status[chat_id] = "member"
+            elif chat_id in rejected:
+                status[chat_id] = "skipped"
         return [
-            ChatLatest(chat_id=chat_id, member=chat_id in tops, top_message_id=tops.get(chat_id))
+            ChatLatest(
+                chat_id=chat_id,
+                member=status[chat_id] == "member",
+                status=status[chat_id],
+                top_message_id=tops.get(chat_id),
+            )
             for chat_id in chat_ids
         ]
 
@@ -717,7 +881,9 @@ class TelethonGateway:
         entity = self._session_input_entity(peer)
         return entity if isinstance(entity, _INPUT_PEER_TYPES) else None
 
-    async def _collect_top_messages(self, batch: list[tuple[str, Any]], tops: dict[str, int]) -> None:
+    async def _collect_top_messages(
+        self, batch: list[tuple[str, Any]], tops: dict[str, int], rejected: set[str]
+    ) -> None:
         request = GetPeerDialogsRequest(peers=[types.InputDialogPeer(peer=peer) for _, peer in batch])
         try:
             result = await self._call(_reject_bad_peers(self.client(request)))
@@ -725,11 +891,12 @@ class TelethonGateway:
             # One unusable peer fails the whole request; bisect to isolate it and skip it for a while.
             if len(batch) == 1:
                 logger.info("telegram_latest_peer_rejected chat_id=%s error=%s", batch[0][0], exc)
-                self._remember_latest_skip(batch[0][0])
+                rejected.add(batch[0][0])
+                self._latest_skip.add(batch[0][0])
                 return
             middle = len(batch) // 2
-            await self._collect_top_messages(batch[:middle], tops)
-            await self._collect_top_messages(batch[middle:], tops)
+            await self._collect_top_messages(batch[:middle], tops, rejected)
+            await self._collect_top_messages(batch[middle:], tops, rejected)
             return
         not_member = {
             utils.get_peer_id(chat)
@@ -745,15 +912,6 @@ class TelethonGateway:
             peer_id = utils.get_peer_id(dialog.peer)
             if str(peer_id) in requested and peer_id not in not_member:
                 tops[str(peer_id)] = dialog.top_message
-
-    def _remember_latest_skip(self, chat_id: str) -> None:
-        ttl = self.settings.telegram_latest_nonmember_ttl
-        if ttl <= 0:
-            return
-        now = time.monotonic()
-        if len(self._latest_skip) >= _UNRESOLVABLE_CACHE_LIMIT:
-            self._latest_skip = {key: value for key, value in self._latest_skip.items() if value > now}
-        self._latest_skip[chat_id] = now + ttl
 
     async def _full_entity(self, entity: Any) -> Any:
         # Session-cache hits are InputPeer* objects carrying only id and access hash, so metadata
@@ -802,17 +960,21 @@ class TelethonGateway:
         if descriptor is None:
             raise ResourceNotFoundError(f"Media item {media_id} was not found.")
 
-        async def iterator() -> AsyncIterator[bytes]:
-            # The permit is taken on first read and released when the response closes the generator.
-            async with self._download_limiter:
-                async for chunk in self.client.iter_download(descriptor.download_media):
-                    yield chunk
-
+        # Fetch the first chunk before headers are sent, so flood waits and connection errors
+        # still become proper HTTP errors. The permit is held until the response closes the stream.
+        chunks = self._download_chunks(descriptor)
+        try:
+            first = await chunks.__anext__()
+        except StopAsyncIteration:
+            first = b""
+        except BaseException:
+            await chunks.aclose()
+            raise
         return MediaStream(
             file_name=descriptor.file_name,
             content_type=descriptor.content_type,
             size_bytes=descriptor.size_bytes,
-            chunks=iterator(),
+            chunks=_PrefetchedStream(first, chunks),
         )
 
     async def bundle_message_media(
@@ -833,19 +995,41 @@ class TelethonGateway:
         )
         if not descriptors:
             raise ResourceNotFoundError(f"Message {message_id} does not contain downloadable media.")
+        limit = self.settings.telegram_bundle_max_bytes
+        if sum(descriptor.size_bytes or 0 for descriptor in descriptors) > limit:
+            raise BundleTooLargeError(limit)
 
-        buffer = io.BytesIO()
-        used_names: set[str] = set()
-        with zipfile.ZipFile(buffer, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
-            manifest = [descriptor.item.model_dump(mode="json") for descriptor in descriptors]
-            archive.writestr("manifest.json", json.dumps(manifest, indent=2))
-            for descriptor in descriptors:
-                file_name = unique_archive_name(descriptor.file_name, used_names)
-                payload = await self._read_media_bytes(descriptor)
-                archive.writestr(file_name, payload)
+        # Names are chosen up front so the manifest records each entry's real archive path.
+        used_names = {"manifest.json"}
+        names = [unique_archive_name(descriptor.file_name, used_names) for descriptor in descriptors]
+        manifest = [
+            {**descriptor.item.model_dump(mode="json"), "archive_name": name}
+            for descriptor, name in zip(descriptors, names, strict=True)
+        ]
+        # Media is already compressed: store entries and spool to disk instead of holding the ZIP in memory.
+        spool = tempfile.SpooledTemporaryFile(max_size=_DOWNLOAD_SPOOL_BYTES)  # noqa: SIM115 - closed by the stream
+        try:
+            written = 0
+            with zipfile.ZipFile(spool, mode="w", compression=zipfile.ZIP_STORED) as archive:
+                archive.writestr("manifest.json", json.dumps(manifest, indent=2))
+                for descriptor, name in zip(descriptors, names, strict=True):
+                    with archive.open(name, mode="w", force_zip64=True) as entry:
+                        # aclosing releases the download permit as soon as the cap stops the stream.
+                        async with aclosing(self._download_chunks(descriptor)) as chunks:
+                            async for chunk in chunks:
+                                written += len(chunk)
+                                if written > limit:
+                                    raise BundleTooLargeError(limit)
+                                entry.write(chunk)
+            size = spool.tell()
+            if size > limit:  # The cap is on the archive, including the manifest and ZIP headers.
+                raise BundleTooLargeError(limit)
+        except BaseException:
+            spool.close()
+            raise
 
         bundle_name = f"telegram-message-{message_id}-media.zip"
-        return MediaBundle(file_name=bundle_name, content=buffer.getvalue())
+        return MediaBundle(file_name=bundle_name, file=spool, size_bytes=size)
 
     async def _media_descriptors(
         self,
@@ -880,12 +1064,22 @@ class TelethonGateway:
             messages=sorted(messages, key=lambda item: item.id),
         )
 
-    async def _read_media_bytes(self, descriptor: MediaDescriptor) -> bytes:
-        chunks = bytearray()
+    async def _download_chunks(self, descriptor: MediaDescriptor) -> AsyncGenerator[bytes, None]:
+        """Download under the shared permit, translating Telegram errors for every chunk."""
         async with self._download_limiter:
-            async for chunk in self.client.iter_download(descriptor.download_media):
-                chunks.extend(chunk)
-        return bytes(chunks)
+            chunks = self.client.iter_download(descriptor.download_media).__aiter__()
+            try:
+                while True:
+                    try:
+                        chunk = await self._translate_errors(chunks.__anext__())
+                    except StopAsyncIteration:
+                        return
+                    yield chunk
+            finally:
+                # Telethon only returns a borrowed other-DC sender at EOF; an aborted download must close it.
+                close = getattr(chunks, "close", None)
+                if close is not None:
+                    await close()
 
     async def _fetch_message(self, entity: Any, message_id: int) -> Any:
         message = await self._call(self.client.get_messages(entity, ids=message_id))
@@ -905,7 +1099,9 @@ class TelethonGateway:
         if cache_key in self._entity_cache:
             return self._entity_cache[cache_key]
 
-        if self._is_numeric_reference(peer_ref):
+        if str(peer_ref).strip().lower() in {"me", "self"}:
+            entity = await self._resolve_self()
+        elif self._is_numeric_reference(peer_ref):
             entity = await self._resolve_numeric(self._lookup_candidates(peer_ref))
         else:
             name = str(peer_ref).strip()
@@ -921,14 +1117,21 @@ class TelethonGateway:
         self._remember_entity(self._entity_key(peer_ref, entity), entity)
         return entity
 
+    async def _resolve_self(self) -> Any:
+        """The owner's concrete input peer, so ids and sender filters work like any other user."""
+        if self._self_peer is None:
+            peer = await self._call(self.client.get_me(input_peer=True))
+            if peer is None:
+                raise self._session_rejected("get-me-unauthorized")
+            self._self_peer = peer
+        return self._self_peer
+
     def _session_input_entity(self, candidate: Any) -> Any | None:
         """Look a peer up in the session database only; never touches the network.
 
         `TelegramClient.get_input_entity` falls back to `contacts.resolveUsername` for strings,
         the most flood-prone read method, so string lookups must not go through it.
         """
-        if isinstance(candidate, str) and candidate.lower() in {"me", "self"}:
-            return types.InputPeerSelf()
         try:
             return self.client.session.get_input_entity(candidate)
         except (TypeError, ValueError):
@@ -944,7 +1147,7 @@ class TelethonGateway:
         for candidate in candidates:
             try:
                 return await self._call(self.client.get_input_entity(candidate))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, ResourceNotFoundError):
                 pass
         try:
             return await self._call(self.client.get_entity(candidates[0]))
@@ -975,22 +1178,11 @@ class TelethonGateway:
                 raise ResourceNotFoundError(f"Unknown chat reference '{name}'.") from exc
 
     def _raise_if_unresolvable(self, key: str, name: str) -> None:
-        expires = self._unresolvable.get(key)
-        if expires is not None:
-            if expires > time.monotonic():
-                raise ResourceNotFoundError(f"Unknown chat reference '{name}'.")
-            del self._unresolvable[key]
+        if key in self._unresolvable:
+            raise ResourceNotFoundError(f"Unknown chat reference '{name}'.")
 
     def _remember_unresolvable(self, key: str) -> None:
-        ttl = self.settings.telegram_resolve_negative_ttl
-        if ttl <= 0:
-            return
-        now = time.monotonic()
-        if len(self._unresolvable) >= _UNRESOLVABLE_CACHE_LIMIT:
-            self._unresolvable = {k: v for k, v in self._unresolvable.items() if v > now}
-            while len(self._unresolvable) >= _UNRESOLVABLE_CACHE_LIMIT:
-                self._unresolvable.pop(next(iter(self._unresolvable)))
-        self._unresolvable[key] = now + ttl
+        self._unresolvable.add(key)
 
     @staticmethod
     def _is_numeric_reference(peer_ref: str | None) -> bool:
@@ -1012,14 +1204,10 @@ class TelethonGateway:
                     candidates.append(types.PeerChannel(abs(numeric)))
                 candidates.append(utils.get_peer(numeric))
         else:
-            candidates.extend(
-                [
-                    numeric,
-                    types.PeerChannel(numeric),
-                    types.PeerChat(numeric),
-                    types.PeerUser(numeric),
-                ]
-            )
+            # A bare positive id is a user, or a channel id from an older response format.
+            # PeerChat is excluded: Telethon casts it to InputPeerChat without any lookup, which
+            # would turn every unknown id into a phantom basic group.
+            candidates.extend([types.PeerUser(numeric), types.PeerChannel(numeric), numeric])
 
         deduped: list[Any] = []
         seen: set[str] = set()
@@ -1039,8 +1227,13 @@ class TelethonGateway:
                 self._entity_cache.pop(stale_key, None)
 
     def _entity_key(self, peer_ref: str | None, entity: Any) -> str:
+        """The marked chat id (-100… for channels), the same format /resolve and chats list return."""
         if entity is None:
             return str(peer_ref)
+        try:
+            return str(utils.get_peer_id(entity))
+        except (TypeError, ValueError):
+            pass
         entity_id = (
             getattr(entity, "channel_id", None)
             or getattr(entity, "chat_id", None)
@@ -1092,14 +1285,23 @@ class TelethonGateway:
             logger.warning("telegram_flood_wait error=%s seconds=%s", type(exc).__name__, seconds)
             raise TelegramFloodWaitError(max(1, int(math.ceil(seconds)))) from exc
         except AuthKeyDuplicatedError as exc:
-            raise AuthenticationRequiredError(
-                "Telegram rejected this session because it is being used elsewhere."
+            raise self._session_rejected(
+                type(exc).__name__,
+                "Telegram rejected this session because it was used elsewhere at the same time. "
+                "Run telegram-proxy-auth and restart the service.",
             ) from exc
+        except (tg_errors.UnauthorizedError, tg_errors.AuthKeyError, tg_errors.AuthKeyNotFound) as exc:
+            # Revoked, expired or deactivated sessions and lost auth keys: terminal until re-authentication.
+            raise self._session_rejected(type(exc).__name__) from exc
         except (
             UsernameInvalidError,
             UsernameNotOccupiedError,
             InviteHashInvalidError,
             InviteHashExpiredError,
+            PeerIdInvalidError,
+            ChatIdInvalidError,
+            UserIdInvalidError,
+            ChannelInvalidError,
         ) as exc:
             raise ResourceNotFoundError(str(exc)) from exc
         except RPCError as exc:
@@ -1109,6 +1311,9 @@ class TelethonGateway:
                 status_code=502,
                 type="https://telegram-proxy/errors/telegram-rpc",
             ) from exc
+        except (ConnectionError, TimeoutError) as exc:
+            logger.warning("telegram_connection_failed error=%s", type(exc).__name__)
+            raise TelegramConnectionError() from exc
 
 
 T = TypeVar("T")
@@ -1141,6 +1346,11 @@ class _ObservedBotStream(AsyncIterator[bytes]):
         await self._stream.aclose()
 
 
+# Bot failures that describe the provider itself; request-scoped errors (not-found, bad-request,
+# file-too-large) stay with the request that caused them.
+_PROVIDER_WIDE_BOT_ERRORS = frozenset({"auth-required", "rate-limited", "unavailable", "invalid-response", "conflict"})
+
+
 class TelegramGateway:
     """Capability router. Provider provenance belongs to each result, never global state."""
 
@@ -1168,6 +1378,7 @@ class TelegramGateway:
         self._last_update_at: datetime | None = None
         self._retry_until = 0.0
         self._poll_task: asyncio.Task[None] | None = None
+        self._supervisor_task: asyncio.Task[None] | None = None
         self._lifecycle_lock = asyncio.Lock()
 
     async def start(self) -> None:
@@ -1175,8 +1386,10 @@ class TelegramGateway:
             if self._started:
                 return
             if self.settings.telegram_bot_mode == "off":
+                # Without the Bot provider a broken session at boot is fatal: fail fast and visibly.
                 await self.telethon.start()
                 self._telethon_started = self._started = True
+                self._start_supervisor()
                 return
             self.bot = self.bot or BotApiClient(
                 self.settings.telegram_bot_token.get_secret_value(),
@@ -1198,17 +1411,10 @@ class TelegramGateway:
                 self._last_error = "store-unavailable"
                 logger.error("bot_startup_failed reason=store-unavailable")
             try:
-                await self.telethon.start()
-                self._telethon_started = True
-                me = await self.telethon.get_me()
-                self._identity_error = me.id != str(self.settings.telegram_bot_owner_user_id)
-                if self._identity_error:
-                    self._last_error = "owner-mismatch"
-                    if self._store_initialized:
-                        self.store.clear_messages()
-            except Exception:
-                self._telethon_started = False
-                logger.warning("telethon_startup_failed")
+                await self._start_telethon()
+            except Exception as exc:
+                # The supervisor keeps retrying; Bot-only reads stay available meanwhile.
+                logger.warning("telethon_startup_failed error=%s detail=%s", type(exc).__name__, exc)
             if self._store_initialized and not self._identity_error:
                 try:
                     await self._initialize_bot()
@@ -1223,6 +1429,59 @@ class TelegramGateway:
                 ):
                     self._poll_task = asyncio.create_task(self._poll_loop(), name="telegram-bot-poller")
             self._started = True
+            self._start_supervisor()
+
+    async def _start_telethon(self) -> None:
+        """Start Telethon and, with the Bot provider enabled, verify both name the same owner."""
+        await self.telethon.start()
+        if self.settings.telegram_bot_mode != "off":
+            try:
+                me = await self.telethon.get_me()
+            except BaseException:
+                await self.telethon.stop()
+                raise
+            self._identity_error = me.id != str(self.settings.telegram_bot_owner_user_id)
+            if self._identity_error:
+                self._last_error = "owner-mismatch"
+                if self._store_initialized and self.store is not None:
+                    self.store.clear_messages()
+        self._telethon_started = True
+
+    def _start_supervisor(self) -> None:
+        if self.settings.telegram_reconnect_interval > 0:
+            self._supervisor_task = asyncio.create_task(self._supervise_telethon(), name="telethon-supervisor")
+
+    async def _supervise_telethon(self) -> None:
+        """Restore Telethon after its bounded auto-reconnect gives up or a hybrid-mode start failed.
+
+        A rejected session is terminal (it needs telegram-proxy-auth), so the supervisor stops then.
+        Open update streams are closed on disconnect so clients re-sync with chats_latest.
+        """
+        base = self.settings.telegram_reconnect_interval
+        delay = base
+        while True:
+            await asyncio.sleep(delay)
+            if self.telethon.auth_failed:
+                logger.error("telethon_supervisor_stopped reason=session-rejected")
+                return
+            if self._telethon_started and self.telethon.is_connected():
+                delay = base
+                continue
+            try:
+                if not self._telethon_started:
+                    await self._start_telethon()
+                else:
+                    logger.warning("telethon_disconnected action=reconnect")
+                    self.telethon.updates.close_all("telegram-disconnected")
+                    await self.telethon.reconnect()
+                logger.info("telethon_connection_restored")
+                delay = base
+            except AuthenticationRequiredError as exc:
+                logger.error("telethon_supervisor_stopped reason=auth-required detail=%s", exc.detail)
+                return
+            except Exception as exc:
+                delay = min(delay * 2, 60.0)
+                logger.warning("telethon_reconnect_failed error=%s retry_in=%s", type(exc).__name__, delay)
 
     async def _initialize_bot(self) -> None:
         assert self.bot is not None
@@ -1238,13 +1497,14 @@ class TelegramGateway:
         async with self._lifecycle_lock:
             self._cache_ready = False
             self._verified_connection_id = None
-            if self._poll_task is not None:
-                self._poll_task.cancel()
-                try:
-                    await self._poll_task
-                except asyncio.CancelledError:
-                    pass
-                self._poll_task = None
+            for task in (self._supervisor_task, self._poll_task):
+                if task is not None:
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+            self._poll_task = self._supervisor_task = None
             try:
                 if self.bot is not None:
                     await self.bot.close()
@@ -1278,10 +1538,19 @@ class TelegramGateway:
             self._cache_ready = False
             self._verified_connection_id = None
             timeout = 0
+        # Telegram keeps undelivered updates for about a day. After a longer gap since the last successful
+        # poll was sent (a suspended host, a long outage), deletions may be lost, so the cache is cleared and
+        # must be drained and reverified. Success is recorded as the send time: only updates before it are
+        # certainly delivered, however long the poll then took.
+        started_at = self.store.now()
+        if self.store.clear_if_poll_gap():
+            self._cache_ready = False
+            self._verified_connection_id = None
+            logger.warning("bot_cache_cleared reason=poll-gap")
         updates = await self.bot.get_updates(self.store.next_update_offset(), timeout)
         # Cache lookups cannot interleave with this synchronous SQLite transaction.
         self.store.ingest_updates(updates)
-        self.store.record_poll_success()
+        self.store.record_poll_success(started_at)
         self._last_update_at = datetime.now(UTC)
         if updates:
             self._cache_ready = False
@@ -1361,6 +1630,8 @@ class TelegramGateway:
                 delay = min(delay * 2, 30)
 
     def _telethon(self) -> TelethonGateway:
+        if self.telethon.auth_failed:
+            raise AuthenticationRequiredError(_SESSION_REJECTED_DETAIL)
         if not self._telethon_started or not self.telethon.is_connected():
             raise TelegramProxyError(
                 title="Telegram capability unavailable",
@@ -1410,6 +1681,9 @@ class TelegramGateway:
             data, (meta or ResponseMeta()).model_copy(update={"provider": provider, "fallback_used": fallback})
         )
 
+    def _telethon_ready(self) -> bool:
+        return self._telethon_started and self.telethon.healthy()
+
     @staticmethod
     def _bot_chat_ref(reference: str) -> bool:
         return bool(re.fullmatch(r"-\d+|@[A-Za-z0-9_]+", reference))
@@ -1422,8 +1696,13 @@ class TelegramGateway:
     def _fallback(method: str, reason: str) -> None:
         logger.info("telegram_provider_fallback method=%s reason=%s", method, reason)
 
+    def _request_error(self, exc: BotApiError) -> None:
+        """Record only provider-wide failures; a bad or inaccessible chat must not block other requests."""
+        if exc.reason in _PROVIDER_WIDE_BOT_ERRORS:
+            self._record_error(exc)
+
     def health_status(self) -> HealthStatus:
-        telethon_healthy = self._telethon_started and self.telethon.is_connected()
+        telethon_healthy = self._telethon_started and self.telethon.healthy()
         enabled = self.settings.telegram_bot_mode != "off"
         bot_healthy = (
             enabled
@@ -1435,7 +1714,7 @@ class TelegramGateway:
         )
         return HealthStatus(
             status="ok" if telethon_healthy and (not enabled or bot_healthy) else "degraded",
-            telegram_connected=telethon_healthy or bot_healthy,
+            telegram_connected=telethon_healthy,
             session_file=str(self.settings.session_file_path),
             primary_provider="bot_api" if self.settings.telegram_bot_mode == "primary" else "telethon",
             bot_api=BotHealth(
@@ -1479,10 +1758,10 @@ class TelegramGateway:
             assert self.bot is not None
             try:
                 chat = serialize_bot_chat(await self.bot.get_chat(chat_ref))
-                if self._bot_available() and chat.type != "private":
+                if self._bot_available() and chat.type != "user":
                     return self._result(chat, provider="bot_api")
             except BotApiError as exc:
-                self._record_error(exc)
+                self._request_error(exc)
                 if not exc.fallback_allowed:
                     raise
         if eligible:
@@ -1491,14 +1770,21 @@ class TelegramGateway:
         return self._result(await self._telethon().get_chat(chat_ref), fallback=eligible)
 
     async def resolve(self, peer_ref: str) -> GatewayResult[ResolveResult]:
-        eligible = self.settings.telegram_bot_mode == "primary" and self._bot_chat_ref(peer_ref)
+        # An explicit resolve should leave the peer usable for history and join, which only the
+        # personal session can do. Bot metadata answers only when Telethon already knows the peer
+        # or cannot be used at all.
+        eligible = (
+            self.settings.telegram_bot_mode == "primary"
+            and self._bot_chat_ref(peer_ref)
+            and (not self._telethon_ready() or self.telethon.knows_peer(peer_ref))
+        )
         if eligible and self._bot_available():
             assert self.bot is not None
             try:
                 chat = serialize_bot_chat(await self.bot.get_chat(peer_ref))
                 # getChat for a private username is the bot's own visibility,
                 # not proof of the personal account's private peer identity.
-                if self._bot_available() and chat.type != "private":
+                if self._bot_available() and chat.type != "user":
                     return self._result(
                         ResolveResult(
                             input=peer_ref,
@@ -1507,7 +1793,7 @@ class TelegramGateway:
                         provider="bot_api",
                     )
             except BotApiError as exc:
-                self._record_error(exc)
+                self._request_error(exc)
                 if not exc.fallback_allowed:
                     raise
         if eligible:
@@ -1536,6 +1822,11 @@ class TelegramGateway:
             return None
         assert self.store is not None and self._verified_connection_id is not None
         try:
+            if self.store.clear_if_poll_gap():
+                self._cache_ready = False
+                self._verified_connection_id = None
+                logger.warning("bot_cache_cleared reason=poll-gap")
+                return None
             return self.store.get_message(self._verified_connection_id, int(chat_ref), message_id)
         except Exception:
             self._record_error(BotApiError("invalid-response"))
@@ -1637,7 +1928,7 @@ class TelegramGateway:
                                     if not accepted:
                                         await chunks.aclose()
                 except BotApiError as exc:
-                    self._record_error(exc)
+                    self._request_error(exc)
                     if not exc.fallback_allowed:
                         raise
             self._bot_available()

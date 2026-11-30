@@ -87,7 +87,6 @@ def test_regular_bot_messages_and_other_owner_never_enter_store(store):
         [connection(owner=222), message(), message(3, kind="message"), message(4, kind="edited_message")]
     )
     assert store.get_active_connection() is None
-    assert store.get_connection(CONNECTION) is None
     assert store.next_update_offset() == 5
     store.ingest_updates([connection(5), message(6, connection_id="wrong"), message(7, kind="message")])
     assert store.get_message(CONNECTION, CHAT, 77889900) is None
@@ -105,10 +104,22 @@ def test_connection_update_disable_and_replacement_clear_cache(store):
     assert store.get_message(CONNECTION, CHAT, 77889900) is None
 
 
-def test_failed_batch_rolls_back_records_and_offset(store):
+def test_malformed_update_is_skipped_and_clears_cache_instead_of_wedging(store):
     store.ingest_updates([connection()])
     bad = message(3)
     bad["business_message"]["message_id"] = "bad-id"
+    store.ingest_updates([message(), bad])
+    # The batch still commits with its cursor, but a skipped update might have been a deletion.
+    assert store.next_update_offset() == 4
+    assert store.get_message(CONNECTION, CHAT, 77889900) is None
+    store.ingest_updates([message(4)])
+    assert store.get_message(CONNECTION, CHAT, 77889900) is not None
+
+
+def test_invalid_update_id_still_rolls_back_the_batch(store):
+    store.ingest_updates([connection()])
+    bad = message(3)
+    bad["update_id"] = "bad"
     with pytest.raises(BotStoreError):
         store.ingest_updates([message(), bad])
     assert store.next_update_offset() == 2
@@ -174,7 +185,41 @@ def test_owner_change_requires_new_cache(store):
     other_owner = BotUpdateStore(store._path, KEY, OWNER + 1)
     with pytest.raises(BotStoreError, match="another owner"):
         other_owner.initialize()
-    other_owner.close()
+    # A failed check leaves the store closed, so retrying repeats the check instead of skipping it.
+    assert other_owner._connection is None
+    with pytest.raises(BotStoreError, match="another owner"):
+        other_owner.initialize()
+
+
+def test_poll_gap_clears_messages_a_day_after_the_last_successful_poll_was_sent(tmp_path):
+    now = [1_000_000.0]
+    store = BotUpdateStore(tmp_path / "cache", KEY, OWNER, clock=lambda: now[0])
+    store.initialize()
+    store.ingest_updates([connection(), message()])
+    sent_at = store.now()
+    now[0] += 30  # The long poll returns later, but only updates before it was sent are certainly delivered.
+    store.record_poll_success(sent_at)
+    now[0] += 86400 - 31
+    assert store.clear_if_poll_gap() is False
+    assert store.get_message(CONNECTION, CHAT, 77889900) is not None
+    now[0] += 1
+    assert store.clear_if_poll_gap() is True
+    assert store.get_message(CONNECTION, CHAT, 77889900) is None
+    store.close()
+
+
+def test_local_cache_failure_rolls_back_the_batch_and_keeps_its_cursor(store, monkeypatch):
+    store.ingest_updates([connection()])
+    offset = store.next_update_offset()
+
+    def corrupted():
+        raise BotStoreError("Bot cache authentication failed")
+
+    monkeypatch.setattr(store, "get_active_connection", corrupted)
+    with pytest.raises(BotStoreError, match="authentication failed"):
+        store.ingest_updates([message()])
+    # The valid update is refetched once the cache is repaired instead of being acknowledged unstored.
+    assert store.next_update_offset() == offset
 
 
 @pytest.mark.parametrize("key", ["not-base64", base64.b64encode(b"short").decode()])

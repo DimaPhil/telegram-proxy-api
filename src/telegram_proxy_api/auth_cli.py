@@ -5,29 +5,29 @@ from getpass import getpass
 
 from telethon import TelegramClient
 from telethon.errors import SessionPasswordNeededError
-from telethon.sessions import SQLiteSession
 
 from .config import get_settings
-from .session import normalize_string_session
+from .session import normalize_string_session, open_private_session
 
 
 async def _authenticate() -> None:
     settings = get_settings()
     settings.validate_telegram_credentials()
     try:
-        settings.telegram_session_dir.mkdir(parents=True, exist_ok=True)
+        settings.telegram_session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     except OSError as exc:
         raise SystemExit(f"Cannot create Telegram session directory '{settings.telegram_session_dir}': {exc}") from exc
 
-    if normalize_string_session(settings.telegram_session_string, settings.session_path):
+    session_string = settings.telegram_session_string
+    if normalize_string_session(session_string.get_secret_value() if session_string else None, settings.session_path):
         print(f"Stored session string in {settings.session_file_path}")
         return
 
-    client = TelegramClient(
-        SQLiteSession(str(settings.session_path)),
-        settings.telegram_api_id,
-        settings.telegram_api_hash,
-    )
+    try:
+        session = open_private_session(settings.session_path)
+    except OSError as exc:
+        raise SystemExit(f"Cannot open Telegram session file '{settings.session_file_path}': {exc}") from exc
+    client = TelegramClient(session, settings.telegram_api_id, settings.telegram_api_hash.get_secret_value())
     await client.connect()
     if await client.is_user_authorized():
         print(f"Telegram session is already authorized: {settings.session_file_path}")

@@ -37,6 +37,20 @@ from .updates import sse_frames
 _MARKED_CHAT_ID = re.compile(r"-?[1-9]\d{0,19}")
 LATEST_CHAT_LIMIT = 100
 STREAM_CHAT_LIMIT = 500
+# Every operation can fail with these problem types; 429 responses carry Retry-After.
+PROBLEM_RESPONSES: dict[int | str, dict[str, Any]] = {
+    400: {"description": "Invalid request.", "model": ProblemDetail},
+    401: {"description": "Missing or invalid API bearer token.", "model": ProblemDetail},
+    403: {"description": "Telegram refused the action (frozen account, not joinable).", "model": ProblemDetail},
+    404: {"description": "Unknown chat, message or media.", "model": ProblemDetail},
+    429: {
+        "description": "Telegram flood wait or a local safety budget; retry after the Retry-After seconds.",
+        "model": ProblemDetail,
+        "headers": {"Retry-After": {"schema": {"type": "integer"}, "description": "Seconds to wait."}},
+    },
+    502: {"description": "Telegram returned an unexpected error.", "model": ProblemDetail},
+    503: {"description": "Telegram session, connection or provider unavailable.", "model": ProblemDetail},
+}
 
 
 def build_content_disposition(file_name: str) -> str:
@@ -116,11 +130,17 @@ def create_app(
             if managed_gateway:
                 await app_gateway.stop()
 
+    # With auth on, the built-in docs routes would bypass the bearer dependency; /schema/* stays available.
+    docs_enabled = not app_settings.api_auth_enabled
     app = FastAPI(
         title=app_settings.app_name,
         version=version("telegram-proxy-api"),
         lifespan=lifespan,
         dependencies=[Depends(require_access_token)],
+        responses=PROBLEM_RESPONSES,
+        docs_url="/docs" if docs_enabled else None,
+        redoc_url="/redoc" if docs_enabled else None,
+        openapi_url="/openapi.json" if docs_enabled else None,
     )
 
     @app.exception_handler(TelegramProxyError)
@@ -194,8 +214,9 @@ def create_app(
                 "description": (
                     "Server-sent events. `event: ready` (data `{}`) once subscribed; `event: message` per new "
                     "message in a requested chat with JSON data {chat_id, message_id, grouped_id, date}; "
-                    "`: ping` comments while idle. Edits, deletions and other chats are never sent. The stream "
-                    "closes if the client falls too far behind; reconnect and re-sync with chats_latest."
+                    "`: ping` comments while idle. Edits, deletions and other chats are never sent. When the "
+                    "server ends the stream it first sends `event: closed` with data {reason} (overflow, "
+                    "shutdown, telegram-disconnected, telegram-auth-required); reconnect and re-sync with chats_latest."
                 ),
                 "content": {"text/event-stream": {"schema": {"type": "string"}}},
             },
@@ -349,7 +370,10 @@ def create_app(
         "/chats/{chat_id}/messages/{message_id}/media/bundle",
         operation_id="media_bundle",
         response_class=StreamingResponse,
-        responses={200: {"content": {"application/zip": {"schema": {"type": "string", "format": "binary"}}}}},
+        responses={
+            200: {"content": {"application/zip": {"schema": {"type": "string", "format": "binary"}}}},
+            413: {"description": "The media exceeds TELEGRAM_BUNDLE_MAX_BYTES.", "model": ProblemDetail},
+        },
     )
     async def bundle_message_media(
         chat_id: str,
@@ -364,21 +388,22 @@ def create_app(
         )
         headers = {
             "Content-Disposition": build_content_disposition(bundle.file_name),
-            "Content-Length": str(len(bundle.content)),
+            "Content-Length": str(bundle.size_bytes),
             "X-Telegram-Provider": bundle.provider,
             "X-Telegram-Fallback": str(bundle.fallback_used).lower(),
         }
-        return StreamingResponse(
-            iter([bundle.content]),
-            media_type="application/zip",
-            headers=headers,
-        )
+        return ClosingStreamingResponse(bundle.chunks(), media_type="application/zip", headers=headers)
 
     @app.get(
         "/chats/{chat_id}/messages/{message_id}/media/{media_id}",
         operation_id="media_download",
         response_class=StreamingResponse,
-        responses={200: {"content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}}},
+        responses={
+            200: {
+                "description": "The file with its own MIME type (Content-Type); Content-Length when known.",
+                "content": {"*/*": {"schema": {"type": "string", "format": "binary"}}},
+            }
+        },
     )
     async def stream_message_media(
         chat_id: str,
@@ -410,6 +435,3 @@ def create_app(
         return PlainTextResponse(payload, media_type="application/yaml")
 
     return app
-
-
-app = create_app()

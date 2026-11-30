@@ -75,6 +75,36 @@ def checksums(directory: Path) -> None:
     )
 
 
+def stage_release_files(root: Path, output: Path, version: str, sha: str) -> None:
+    """Add the installer, its dependency constraints and metadata next to the built packages, then hash all."""
+    shutil.copyfile(root / "scripts" / "install-tg.py", output / "install-tg.py")
+    shutil.copyfile(root / "requirements.lock", output / "requirements.lock")
+    (output / "release.json").write_text(json.dumps({"version": version, "commit": sha}, indent=2) + "\n")
+    checksums(output)
+
+
+def normalized_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def locked_versions(lockfile: Path) -> dict[str, str]:
+    """Map normalized package names to the versions pinned in a `uv pip compile` lock."""
+    return {
+        normalized_name(match.group(1)): match.group(2)
+        for match in re.finditer(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;]+)", lockfile.read_text(), re.MULTILINE)
+    }
+
+
+def check_locked(installed: list[dict[str, str]], locked: dict[str, str]) -> None:
+    """Every installed dependency the lock pins must match it, and HTTPX must be among them."""
+    versions = {normalized_name(item["name"]): item["version"] for item in installed}
+    if "httpx" not in versions or "httpx" not in locked:
+        raise ValueError("Smoke install is missing HTTPX or the lock does not pin it")
+    mismatched = sorted(name for name, value in versions.items() if name in locked and locked[name] != value)
+    if mismatched:
+        raise ValueError(f"Release installer ignored requirements.lock for: {', '.join(mismatched)}")
+
+
 def smoke_cli(directory: Path, version: str) -> None:
     """Exercise the actual release installer without touching the runner's user files."""
     with tempfile.TemporaryDirectory(prefix="tg-release-smoke-") as temporary:
@@ -90,6 +120,14 @@ def smoke_cli(directory: Path, version: str) -> None:
         if actual_version != f"tg {version}":
             raise ValueError("Installed CLI version does not match the release")
         subprocess.run([str(executable), "operations", "list"], env=environment, check=True, stdout=subprocess.DEVNULL)
+        # The installer must honor the release's dependency lock, not resolve the newest HTTPX.
+        python = executable.resolve().parent / "python"
+        installed = json.loads(
+            subprocess.check_output(
+                [str(python), "-m", "pip", "list", "--format=json", "--disable-pip-version-check"], text=True
+            )
+        )
+        check_locked(installed, locked_versions(directory / "requirements.lock"))
         for name in (
             ".agents/skills/tg/SKILL.md",
             ".local/share/bash-completion/completions/tg",
@@ -155,9 +193,7 @@ def main() -> None:
     wheels = sorted(output.glob("*.whl"))
     if len(wheels) != 2 or len(list(output.glob("*.tar.gz"))) != 2:
         raise ValueError("Expected exactly one wheel and sdist per project")
-    shutil.copyfile(root / "scripts" / "install-tg.py", output / "install-tg.py")
-    (output / "release.json").write_text(json.dumps({"version": version, "commit": sha}, indent=2) + "\n")
-    checksums(output)
+    stage_release_files(root, output, version, sha)
     smoke_cli(output, version)
     if not args.publish:
         print(f"Built {tag} in {output}")

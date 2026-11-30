@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 from contextlib import contextmanager
 from datetime import UTC, datetime
 
@@ -197,7 +198,7 @@ class FakeTelethon:
         return MediaStream(file_name="фото.jpg", content_type="image/jpeg", size_bytes=3, chunks=_stream_bytes(b"abc"))
 
     async def bundle_message_media(self, *, chat_ref: str, message_id: int, include_album: bool):
-        return MediaBundle(file_name="архив.zip", content=b"zip")
+        return MediaBundle(file_name="архив.zip", file=io.BytesIO(b"zip"), size_bytes=3)
 
     async def join_chat(self, chat_ref: str):
         self.calls["join_chat"] = {"chat_ref": chat_ref}
@@ -205,7 +206,7 @@ class FakeTelethon:
 
     async def latest_messages(self, chat_ids: list[str]):
         self.calls["latest_messages"] = {"chat_ids": chat_ids}
-        return [ChatLatest(chat_id=chat_id, member=True, top_message_id=10) for chat_id in chat_ids]
+        return [ChatLatest(chat_id=chat_id, member=True, status="member", top_message_id=10) for chat_id in chat_ids]
 
 
 class FiniteHub(UpdateHub):
@@ -470,3 +471,14 @@ async def test_stream_closes_upstream_when_response_start_fails():
     with pytest.raises(Exception):
         await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
     assert stream.closed
+
+
+@pytest.mark.parametrize("path", ["/docs", "/redoc", "/openapi.json"])
+def test_builtin_docs_are_disabled_when_auth_is_enabled(path):
+    with create_test_client(auth_enabled=True, bearer_token="secret") as client:
+        assert client.get(path).status_code == 404
+        schema = client.get("/schema/openapi.json", headers={"Authorization": "Bearer secret"})
+    assert schema.status_code == 200
+    assert "429" in schema.json()["paths"]["/chats/{chat_id}/messages"]["get"]["responses"]
+    with create_test_client() as client:
+        assert client.get(path).status_code == 200
