@@ -124,7 +124,7 @@ def _peer(peer: _Peer | None) -> PeerRef | None:
         id=str(peer.id),
         display_name=_name(peer),
         username=peer.username,
-        type=peer.type or ("bot" if peer.is_bot else "user"),
+        type=_CHAT_TYPES.get(peer.type, peer.type) if peer.type else ("bot" if peer.is_bot else "user"),
     )
 
 

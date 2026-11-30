@@ -14,7 +14,7 @@ async def _authenticate() -> None:
     settings = get_settings()
     settings.validate_telegram_credentials()
     try:
-        settings.telegram_session_dir.mkdir(parents=True, exist_ok=True)
+        settings.telegram_session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     except OSError as exc:
         raise SystemExit(f"Cannot create Telegram session directory '{settings.telegram_session_dir}': {exc}") from exc
 

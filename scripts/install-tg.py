@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 import uuid
 import venv
@@ -156,8 +157,17 @@ def main() -> None:
                     raise ValueError("Latest release does not have a supported version")
                 version = tag[1:]
             base = f"https://github.com/{REPOSITORY}/releases/download/v{version}"
-            for name in ("SHA256SUMS", wheel_name(version), LOCKFILE):
+            for name in ("SHA256SUMS", wheel_name(version)):
                 download(f"{base}/{name}", assets / name)
+            try:
+                download(f"{base}/{LOCKFILE}", assets / LOCKFILE)
+            except urllib.error.HTTPError as error:
+                if error.code != 404:
+                    raise
+                raise ValueError(
+                    f"Release v{version} has no {LOCKFILE}; install it with that release's own installer: "
+                    f"{base}/install-tg.py"
+                ) from None
         assert version is not None
         launcher = install(assets, version, args.prefix, args.bin_dir)
     print(f"Installed tg {version}: {launcher}")

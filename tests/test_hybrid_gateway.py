@@ -579,6 +579,24 @@ async def test_poll_gap_clears_cache_before_serving(hybrid, monkeypatch):
     assert gateway.health_status().status == "degraded"
 
 
+async def test_poll_success_is_dated_when_it_was_sent_so_a_suspended_poll_leaves_a_gap(hybrid, monkeypatch):
+    gateway, bot, _ = hybrid
+    assert gateway.store is not None
+    now = [gateway.store.now()]
+    monkeypatch.setattr(gateway.store, "_clock", lambda: now[0])
+
+    async def suspended(offset, timeout):
+        now[0] += 25 * 3600  # The host sleeps through the long poll.
+        return []
+
+    monkeypatch.setattr(bot, "get_updates", suspended)
+    await gateway._poll_once(30)
+
+    result = await gateway.get_message(chat_ref="200", message_id=10)
+    assert result.meta.provider == "telethon" and result.meta.fallback_used
+    assert gateway.store.get_message("connection", 200, 10) is None
+
+
 async def test_resolve_prefers_telethon_when_the_session_lacks_the_peer(hybrid):
     gateway, bot, telethon = hybrid
     telethon.knows_peer.return_value = False

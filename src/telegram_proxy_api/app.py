@@ -216,7 +216,7 @@ def create_app(
                     "message in a requested chat with JSON data {chat_id, message_id, grouped_id, date}; "
                     "`: ping` comments while idle. Edits, deletions and other chats are never sent. When the "
                     "server ends the stream it first sends `event: closed` with data {reason} (overflow, "
-                    "shutdown, telegram-disconnected); reconnect and re-sync with chats_latest."
+                    "shutdown, telegram-disconnected, telegram-auth-required); reconnect and re-sync with chats_latest."
                 ),
                 "content": {"text/event-stream": {"schema": {"type": "string"}}},
             },

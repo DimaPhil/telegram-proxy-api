@@ -1117,11 +1117,11 @@ async def test_chat_pages_reuse_recent_dialogs(gateway, fake_client):
     fake_client.get_dialogs = counted
     fake_client.dialogs = [make_dialog(make_chat(index)) for index in range(10)]
 
-    await gateway.list_chats(page=3, page_size=2)
-    await gateway.list_chats(page=1, page_size=2)
-    await gateway.list_chats(page=2, page_size=2)
+    for page in (1, 2, 3, 1):
+        await gateway.list_chats(page=page, page_size=2)
 
-    assert calls == [7]
+    # Fetching a whole Telegram request (100 dialogs) lets forward pages hit the cache too.
+    assert calls == [100]
 
 
 def test_expiring_keys_are_bounded_and_expire(monkeypatch):
@@ -1137,3 +1137,163 @@ def test_expiring_keys_are_bounded_and_expire(monkeypatch):
     disabled = pacing_module.ExpiringKeys(ttl=0, limit=2)
     disabled.add("a")
     assert "a" not in disabled
+
+
+@pytest.mark.asyncio
+async def test_until_boundary_messages_do_not_use_up_the_page(gateway, fake_client, monkeypatch):
+    fake_client.input_entities.append((200, make_chat(200)))
+    until = datetime(2026, 5, 6, tzinfo=UTC)
+    boundary = [dated_message(index, day=6, sender_id=1) for index in (12, 11)]
+    for message in boundary:
+        message.date = until
+    older = [dated_message(index, day=index, sender_id=1) for index in (5, 4, 3)]
+    limits = []
+
+    async def inclusive(entity=None, limit=None, *, offset_date=None, **kwargs):
+        # Telegram can include messages dated exactly at offset_date.
+        limits.append(limit)
+        for message in (boundary + older)[:limit]:
+            yield message
+
+    monkeypatch.setattr(fake_client, "iter_messages", inclusive)
+    messages, meta = await gateway.list_messages(
+        chat_ref="200", page=1, page_size=2, filters=MessageFilter(until=until)
+    )
+
+    assert [message.id for message in messages] == ["5", "4"]
+    assert meta.next_before_id == 4 and meta.total is None
+    assert limits == [None]
+
+
+@pytest.mark.asyncio
+async def test_bundle_cap_counts_the_whole_archive(settings, fake_client):
+    limited = settings.model_copy(update={"telegram_bundle_max_bytes": 64})
+    gateway = TelegramGateway(limited, client_factory=lambda *args, **kwargs: fake_client)
+    gateway._client, gateway._started = fake_client, True
+    fake_client.input_entities.append((200, make_chat(200)))
+    media, file = make_media(payload=b"x" * 10)
+    fake_client.messages_by_id[10] = make_message(10, media=media, file=file)
+
+    # The media fits, but the manifest and ZIP headers push the archive over the cap.
+    with pytest.raises(BundleTooLargeError):
+        await gateway.bundle_message_media(chat_ref="200", message_id=10, include_album=False)
+    assert gateway._download_limiter._value == limited.telegram_download_concurrency
+
+
+class ClosableDownload:
+    def __init__(self, chunks):
+        self._chunks = iter(chunks)
+        self.closed = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        try:
+            return next(self._chunks)
+        except StopIteration:
+            raise StopAsyncIteration from None
+
+    async def close(self):
+        self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_an_aborted_download_closes_telethon_iterator_and_releases_the_permit(settings, fake_client, monkeypatch):
+    limited = settings.model_copy(update={"telegram_bundle_max_bytes": 1000})
+    gateway = TelegramGateway(limited, client_factory=lambda *args, **kwargs: fake_client)
+    gateway._client, gateway._started = fake_client, True
+    fake_client.input_entities.append((200, make_chat(200)))
+    media, file = make_media(payload=b"x")
+    file.size = None  # Unknown size: only the streamed bytes can trip the cap.
+    fake_client.messages_by_id[10] = make_message(10, media=media, file=file)
+    downloads: list[ClosableDownload] = []
+
+    def iter_download(_media):
+        downloads.append(ClosableDownload([b"x" * 600, b"x" * 600, b"never"]))
+        return downloads[-1]
+
+    monkeypatch.setattr(fake_client, "iter_download", iter_download)
+    with pytest.raises(BundleTooLargeError):
+        await gateway.bundle_message_media(chat_ref="200", message_id=10, include_album=False)
+    stream = await gateway.stream_message_media(chat_ref="200", message_id=10, media_id="10:0")
+    await stream.chunks.aclose()
+
+    assert [download.closed for download in downloads] == [True, True]
+    assert gateway._download_limiter._value == limited.telegram_download_concurrency
+
+
+@pytest.mark.asyncio
+async def test_session_rejection_closes_update_streams_so_monitors_exit(gateway):
+    async def revoked():
+        raise rpc_errors.AuthKeyUnregisteredError(request=None)
+
+    with gateway.updates.subscribe(frozenset({"1"})) as subscription:
+        with pytest.raises(AuthenticationRequiredError):
+            await gateway._call(revoked())
+        assert subscription.closed_reason == "telegram-auth-required"
+    assert gateway.auth_failed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error", [rpc_errors.AuthKeyDuplicatedError(request=None), rpc_errors.common.AuthKeyNotFound()]
+)
+async def test_lost_auth_keys_are_terminal_session_failures(gateway, error):
+    async def failing():
+        raise error
+
+    with pytest.raises(AuthenticationRequiredError):
+        await gateway._call(failing())
+    assert gateway.auth_failed and not gateway.healthy()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["get_me", "self_peer"])
+async def test_get_me_none_means_the_session_was_revoked(gateway, fake_client, monkeypatch, operation):
+    async def logged_out(input_peer=False):
+        return None  # Telethon swallows UnauthorizedError in get_me and returns None.
+
+    monkeypatch.setattr(fake_client, "get_me", logged_out)
+    with pytest.raises(AuthenticationRequiredError):
+        if operation == "get_me":
+            await gateway.get_me()
+        else:
+            await gateway._resolve_self()
+    assert gateway.auth_failed
+
+
+@pytest.mark.asyncio
+async def test_unauthorized_start_is_remembered(settings):
+    fake_client = FakeClient()
+    fake_client.authorized = False
+    gateway = TelegramGateway(settings, client_factory=lambda *args, **kwargs: fake_client)
+
+    with pytest.raises(AuthenticationRequiredError):
+        await gateway.start()
+    assert gateway.auth_failed
+
+
+@pytest.mark.asyncio
+async def test_reconnect_fully_disconnects_and_rechecks_the_session(gateway, fake_client, monkeypatch):
+    events: list[str] = []
+    fake_client.connected = False
+
+    async def disconnect():
+        events.append("disconnect")
+
+    async def connect():
+        events.append("connect")
+
+    async def call(request):
+        events.append(type(request).__name__)
+        raise rpc_errors.SessionRevokedError(request=None)
+
+    monkeypatch.setattr(fake_client, "disconnect", disconnect)
+    monkeypatch.setattr(fake_client, "connect", connect)
+    monkeypatch.setattr(FakeClient, "__call__", lambda self, request: call(request))
+
+    with pytest.raises(AuthenticationRequiredError):
+        await gateway.reconnect()
+    assert events == ["disconnect", "connect", "GetUsersRequest"]
+    assert gateway.auth_failed

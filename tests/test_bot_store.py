@@ -191,19 +191,35 @@ def test_owner_change_requires_new_cache(store):
         other_owner.initialize()
 
 
-def test_poll_gap_clears_messages_only_after_a_day(tmp_path):
+def test_poll_gap_clears_messages_a_day_after_the_last_successful_poll_was_sent(tmp_path):
     now = [1_000_000.0]
     store = BotUpdateStore(tmp_path / "cache", KEY, OWNER, clock=lambda: now[0])
     store.initialize()
     store.ingest_updates([connection(), message()])
-    store.record_poll_success()
-    now[0] += 86400 + 29  # A day minus the in-flight long poll is not yet a gap.
-    assert store.clear_if_poll_gap(slack=30) is False
+    sent_at = store.now()
+    now[0] += 30  # The long poll returns later, but only updates before it was sent are certainly delivered.
+    store.record_poll_success(sent_at)
+    now[0] += 86400 - 31
+    assert store.clear_if_poll_gap() is False
     assert store.get_message(CONNECTION, CHAT, 77889900) is not None
     now[0] += 1
-    assert store.clear_if_poll_gap(slack=30) is True
+    assert store.clear_if_poll_gap() is True
     assert store.get_message(CONNECTION, CHAT, 77889900) is None
     store.close()
+
+
+def test_local_cache_failure_rolls_back_the_batch_and_keeps_its_cursor(store, monkeypatch):
+    store.ingest_updates([connection()])
+    offset = store.next_update_offset()
+
+    def corrupted():
+        raise BotStoreError("Bot cache authentication failed")
+
+    monkeypatch.setattr(store, "get_active_connection", corrupted)
+    with pytest.raises(BotStoreError, match="authentication failed"):
+        store.ingest_updates([message()])
+    # The valid update is refetched once the cache is repaired instead of being acknowledged unstored.
+    assert store.next_update_offset() == offset
 
 
 @pytest.mark.parametrize("key", ["not-base64", base64.b64encode(b"short").decode()])

@@ -245,3 +245,20 @@ def test_existing_release_does_not_treat_network_errors_as_absence(
     )
     with pytest.raises(RuntimeError):
         release.existing_release("v1.2.0")
+
+
+def test_installer_points_old_releases_without_a_lock_to_their_own_installer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    import urllib.error
+
+    def download(url: str, destination: Path) -> None:
+        if url.endswith("/requirements.lock"):
+            raise urllib.error.HTTPError(url, 404, "Not Found", None, None)  # type: ignore[arg-type]
+        destination.write_bytes(b"")
+
+    monkeypatch.setattr(installer, "download", download)
+    monkeypatch.setattr(sys, "argv", ["install-tg.py", "--version", "1.2.0", "--prefix", str(tmp_path)])
+    with pytest.raises(ValueError, match=r"v1\.2\.0 has no requirements\.lock.*v1\.2\.0/install-tg\.py"):
+        installer.main()

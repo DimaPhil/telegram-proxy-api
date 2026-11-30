@@ -27,6 +27,10 @@ class BotStoreError(Exception):
     """Cache corruption or invalid updates; safe to expose as a category only."""
 
 
+class MalformedBotUpdateError(BotStoreError):
+    """An incoming update that cannot be applied; unlike local cache failures it is skipped, not retried."""
+
+
 class BotUpdateStore:
     def __init__(
         self,
@@ -138,7 +142,11 @@ class BotUpdateStore:
         value = self._state("next_update_offset")
         return int(value) if value is not None else None
 
+    def now(self) -> float:
+        return self._clock()
+
     def last_poll_success_at(self) -> float | None:
+        """When the last successful poll was sent: Telegram has delivered every update before it."""
         value = self._state("last_poll_success_at")
         return float(value) if value is not None else None
 
@@ -160,9 +168,10 @@ class BotUpdateStore:
             self._db.execute("DELETE FROM bot_state WHERE key IN ('next_update_offset', 'last_nonempty_update_at')")
         return True
 
-    def record_poll_success(self) -> None:
+    def record_poll_success(self, started_at: float | None = None) -> None:
+        """Record a successful poll by the time it was sent (`now()` before the request)."""
         with self._db:
-            self._set_state("last_poll_success_at", str(self._clock()))
+            self._set_state("last_poll_success_at", str(self._clock() if started_at is None else started_at))
             self._expire()
 
     def prepare_startup(self) -> None:
@@ -172,13 +181,13 @@ class BotUpdateStore:
                 self._db.execute("DELETE FROM bot_messages")
             self._expire()
 
-    def clear_if_poll_gap(self, slack: float = 0) -> bool:
-        """Clear messages when the last successful poll is a day old (plus an in-flight poll's `slack`).
+    def clear_if_poll_gap(self) -> bool:
+        """Clear messages when the last successful poll was sent a day ago or more.
 
         Telegram keeps undelivered updates for about 24 hours, so deletions from a longer gap are lost.
         """
         last_success = self.last_poll_success_at()
-        if last_success is None or self._clock() - last_success - max(slack, 0) < _POLL_GAP_SECONDS:
+        if last_success is None or self._clock() - last_success < _POLL_GAP_SECONDS:
             return False
         self.clear_messages()
         return True
@@ -193,13 +202,13 @@ class BotUpdateStore:
     @staticmethod
     def _integer(value: Any) -> int:
         if not isinstance(value, int) or isinstance(value, bool):
-            raise BotStoreError("Invalid Bot update identifier")
+            raise MalformedBotUpdateError("Invalid Bot update identifier")
         return value
 
     @staticmethod
     def _string(value: Any) -> str:
         if not isinstance(value, str) or not value:
-            raise BotStoreError("Invalid Bot connection identifier")
+            raise MalformedBotUpdateError("Invalid Bot connection identifier")
         return value
 
     def get_active_connection(self) -> dict[str, Any] | None:
@@ -214,13 +223,13 @@ class BotUpdateStore:
     def _connection_update(self, connection: dict[str, Any], update_id: int, *, revalidation: bool = False) -> bool:
         user = connection.get("user")
         if not isinstance(user, dict):
-            raise BotStoreError("Invalid Bot connection owner")
+            raise MalformedBotUpdateError("Invalid Bot connection owner")
         if self._integer(user.get("id")) != self._owner:
             return False
         connection_id = self._string(connection.get("id"))
         enabled = connection.get("is_enabled")
         if not isinstance(enabled, bool):
-            raise BotStoreError("Invalid Bot connection state")
+            raise MalformedBotUpdateError("Invalid Bot connection state")
         key = self._index("connection", connection_id)
         row = self._db.execute(
             "SELECT update_id, encrypted_json FROM bot_connections WHERE connection_key = ?", (key,)
@@ -287,9 +296,10 @@ class BotUpdateStore:
                 self._db.execute("SAVEPOINT bot_update")
                 try:
                     self._ingest_update(update, update_id)
-                except BotStoreError as exc:
-                    # Skip a malformed update instead of refetching it until Telegram drops it. It may
-                    # have been a deletion, so drop all cached messages rather than risk serving one.
+                except MalformedBotUpdateError as exc:
+                    # Skip a malformed update instead of refetching it until Telegram drops it. It may have
+                    # been a deletion, so drop all cached messages rather than risk serving one. Local cache
+                    # failures are not caught here: they roll back the whole batch and keep its cursor.
                     self._db.execute("ROLLBACK TO bot_update")
                     self._db.execute("DELETE FROM bot_messages")
                     logger.warning("bot_update_skipped update_id=%s reason=%s", update_id, exc)
@@ -304,20 +314,20 @@ class BotUpdateStore:
         connection = update.get("business_connection")
         if connection is not None:
             if not isinstance(connection, dict):
-                raise BotStoreError("Invalid Bot connection update")
+                raise MalformedBotUpdateError("Invalid Bot connection update")
             self._connection_update(connection, update_id)
         for kind in ("business_message", "edited_business_message", "deleted_business_messages"):
             payload = update.get(kind)
             if payload is None:
                 continue
             if not isinstance(payload, dict):
-                raise BotStoreError("Invalid Bot message update")
+                raise MalformedBotUpdateError("Invalid Bot message update")
             active = self.get_active_connection()
             if active is None or payload.get("business_connection_id") != active.get("id"):
                 continue
             chat = payload.get("chat")
             if not isinstance(chat, dict):
-                raise BotStoreError("Invalid Bot message chat")
+                raise MalformedBotUpdateError("Invalid Bot message chat")
             if chat.get("type") != "private":
                 continue
             connection_key = self._index("connection", self._string(active.get("id")))
@@ -325,7 +335,7 @@ class BotUpdateStore:
             if kind == "deleted_business_messages":
                 message_ids = payload.get("message_ids")
                 if not isinstance(message_ids, list):
-                    raise BotStoreError("Invalid Bot deletion update")
+                    raise MalformedBotUpdateError("Invalid Bot deletion update")
                 for message_id in message_ids:
                     self._db.execute(
                         "DELETE FROM bot_messages WHERE connection_key=? AND chat_key=? AND message_key=?",

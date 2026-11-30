@@ -488,3 +488,17 @@ async def test_latest_does_not_bisect_errors_that_do_not_name_a_peer(gateway, cl
     assert caught.value.status_code == 502
     assert len(client.requests_of(GetPeerDialogsRequest)) == 1
     assert len(gateway._latest_skip) == 0
+
+
+@pytest.mark.asyncio
+async def test_latest_reports_this_requests_rejections_as_skipped_without_a_cooldown(gateway, client):
+    from telegram_proxy_api.pacing import ExpiringKeys
+
+    gateway._latest_skip = ExpiringKeys(0, 10)  # TELEGRAM_LATEST_NONMEMBER_TTL=0
+    client.know(CHANNEL, OTHER)
+    client.tops.update({CHANNEL: 1, OTHER: 2})
+    client.rejected.add(OTHER)
+
+    result = await gateway.latest_messages([str(CHANNEL), str(OTHER)])
+
+    assert [item.status for item in result] == ["member", "skipped"]

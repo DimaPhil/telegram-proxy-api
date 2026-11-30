@@ -183,6 +183,13 @@ def test_forward_origins(origin: dict[str, Any], peer_id: str | None, name: str 
     assert forward.telegram_raw["type"] == origin["type"]
 
 
+def test_nested_peers_use_the_telethon_chat_types() -> None:
+    origin = {"type": "chat", "date": 1, "sender_chat": {"id": -5, "type": "group", "title": "G"}}
+    result = serialize_bot_message(message(forward_origin=origin))
+    assert result.forward_info is not None and result.forward_info.from_peer is not None
+    assert result.forward_info.from_peer.type == "chat"
+
+
 def test_sender_chat_and_no_media() -> None:
     result = serialize_bot_message(message(sender_chat={"id": -1, "type": "channel", "title": "Channel"}))
     assert result.sender is not None and result.sender.type == "channel"
