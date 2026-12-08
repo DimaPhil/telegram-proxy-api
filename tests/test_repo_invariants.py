@@ -1,0 +1,337 @@
+"""Repository invariants enforced as code: the read-only surface, provider boundaries, packaging and gates."""
+
+from __future__ import annotations
+
+import ast
+import re
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+import yaml
+from fastapi.routing import APIRoute
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
+from packaging.version import Version
+
+from telegram_proxy_api.app import create_app
+from telegram_proxy_api.config import Settings
+
+ROOT = Path(__file__).resolve().parents[1]
+SERVER = ROOT / "src" / "telegram_proxy_api"
+CLI = ROOT / "cli" / "src" / "telegram_proxy_cli"
+LOCK_COMMAND = (
+    "uv pip compile pyproject.toml cli/pyproject.toml --extra dev --universal --output-file requirements.lock"
+)
+
+# The owner-authorized exception to read-only: join a public channel, then mute and archive it.
+JOIN_ROUTE = ("POST", "/chats/{chat_id}/join")
+JOIN_REQUESTS = {"JoinChannelRequest", "UpdateNotifySettingsRequest", "EditPeerFoldersRequest"}
+# High-level TelegramClient members the gateway may touch. Add only methods that cannot change account state.
+TELETHON_CLIENT_MEMBERS = {
+    "add_event_handler",
+    "connect",
+    "disconnect",
+    "download_profile_photo",
+    "get_dialogs",
+    "get_entity",
+    "get_input_entity",
+    "get_me",
+    "get_messages",
+    "is_user_authorized",
+    "iter_download",
+    "iter_messages",
+    "session",
+}
+# On a session miss, get_entity/get_input_entity with a string silently call contacts.resolveUsername.
+ENTITY_LOOKUP_FUNCTIONS = {"_full_entity", "_resolve_numeric", "_resolve_remote_name"}
+
+
+def parse(path: Path) -> ast.Module:
+    return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+
+
+def functions(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+    return [node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+
+
+def enclosing(tree: ast.Module) -> dict[ast.AST, str]:
+    owner: dict[ast.AST, str] = {}
+    for function in functions(tree):
+        for node in ast.walk(function):
+            owner[node] = function.name  # innermost wins: ast.walk visits outer functions first
+    return owner
+
+
+def test_http_surface_is_read_only_except_join() -> None:
+    app = create_app(settings=Settings(_env_file=None))
+    writes = {
+        (method, route.path)
+        for route in app.routes
+        if isinstance(route, APIRoute)
+        for method in route.methods - {"GET", "HEAD"}
+    }
+
+    assert writes == {JOIN_ROUTE}, "The API is read-only; chats_join is the only owner-authorized write."
+
+
+def test_every_route_has_an_explicit_operation_id() -> None:
+    app = create_app(settings=Settings(_env_file=None))
+    missing = [
+        route.path
+        for route in app.routes
+        if isinstance(route, APIRoute) and route.include_in_schema and not route.operation_id
+    ]
+
+    assert missing == [], "Pass a stable operation_id=...; CLI commands and the OpenAPI snapshot key on it."
+
+
+def test_readme_lists_every_operation() -> None:
+    app = create_app(settings=Settings(_env_file=None))
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    missing = [
+        f"{method} {route.path}"
+        for route in app.routes
+        if isinstance(route, APIRoute) and route.include_in_schema
+        for method in sorted(route.methods - {"HEAD"})
+        if f"`{method} {route.path}" not in readme
+    ]
+
+    assert missing == [], "Add these operations to the README API Surface list."
+
+
+def test_telethon_requests_are_reads_except_the_join() -> None:
+    imported: dict[str, Path] = {}
+    for path in sorted(SERVER.glob("*.py")):
+        for node in ast.walk(parse(path)):
+            if isinstance(node, ast.Import):
+                assert not any(alias.name.startswith("telethon.tl.functions") for alias in node.names), path
+            if isinstance(node, ast.ImportFrom) and node.module:
+                names = {alias.name for alias in node.names}
+                assert not (node.module in {"telethon", "telethon.tl"} and "functions" in names), path
+                if node.module.startswith("telethon.tl.functions"):
+                    imported.update(dict.fromkeys(names, path))
+    writes = {name for name in imported if not name.startswith("Get")}
+
+    assert writes <= JOIN_REQUESTS, f"Telethon write requests are limited to the join: {sorted(writes - JOIN_REQUESTS)}"
+    gateway = parse(SERVER / "gateway.py")
+    owner = enclosing(gateway)
+    used_outside_join = {
+        node.id
+        for node in ast.walk(gateway)
+        if isinstance(node, ast.Name) and node.id in JOIN_REQUESTS and owner.get(node) not in {None, "join_chat"}
+    }
+    assert used_outside_join == set(), "Join, mute and archive requests belong to TelethonGateway.join_chat only."
+
+
+def test_telethon_client_members_are_allowlisted() -> None:
+    used = {
+        node.attr
+        for node in ast.walk(parse(SERVER / "gateway.py"))
+        if isinstance(node, ast.Attribute)
+        and (
+            (isinstance(node.value, ast.Attribute) and node.value.attr == "client")
+            or (isinstance(node.value, ast.Name) and node.value.id == "client")
+        )
+    }
+
+    assert used <= TELETHON_CLIENT_MEMBERS, (
+        f"Unreviewed TelegramClient members: {sorted(used - TELETHON_CLIENT_MEMBERS)}"
+    )
+
+
+def test_entity_lookups_stay_in_the_resolution_helpers() -> None:
+    gateway = parse(SERVER / "gateway.py")
+    owner = enclosing(gateway)
+    callers = {
+        owner.get(node, "<module>")
+        for node in ast.walk(gateway)
+        if isinstance(node, ast.Attribute)
+        and node.attr in {"get_entity", "get_input_entity"}
+        and isinstance(node.value, ast.Attribute)
+        and node.value.attr == "client"
+    }
+
+    assert callers <= ENTITY_LOOKUP_FUNCTIONS, (
+        "client.get_entity/get_input_entity resolve unknown strings remotely; use _session_input_entity, "
+        f"_resolve_numeric or _resolve_remote_name instead of calling them from {sorted(callers - ENTITY_LOOKUP_FUNCTIONS)}"
+    )
+
+
+def test_bot_api_methods_are_reads() -> None:
+    tree = parse(SERVER / "bot_client.py")
+    owner = enclosing(tree)
+    for node in ast.walk(tree):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"_call", "_object"}
+            and node.args
+        ):
+            continue
+        method = node.args[0]
+        if isinstance(method, ast.Constant):
+            assert isinstance(method.value, str) and method.value.startswith("get"), method.value
+        else:
+            assert owner.get(node) == "_object", f"Bot API method must be a literal get* name (line {node.lineno})"
+
+
+def test_cli_imports_only_stdlib_httpx_and_itself() -> None:
+    allowed = set(sys.stdlib_module_names) | {"httpx", "telegram_proxy_cli"}
+    foreign = set()
+    for path in CLI.rglob("*.py"):
+        for node in ast.walk(parse(path)):
+            if isinstance(node, ast.Import):
+                modules = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                modules = [node.module]
+            else:
+                continue
+            foreign |= {f"{path.name}:{name}" for name in modules if name.split(".")[0] not in allowed}
+    project = tomllib.loads((ROOT / "cli" / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+
+    assert foreign == set(), "The CLI is HTTP-only: no server, Telethon, session or Bot imports."
+    assert [re.split(r"[<>=!~\[ ]", item)[0] for item in project["dependencies"]] == ["httpx"]
+
+
+def test_api_and_cli_release_with_one_version() -> None:
+    versions = {
+        tomllib.loads((ROOT / name).read_text(encoding="utf-8"))["project"]["version"]
+        for name in ("pyproject.toml", "cli/pyproject.toml")
+    }
+
+    assert len(versions) == 1, "Release stamps both versions in the build checkout; never bump them in a commit."
+
+
+def test_both_suites_keep_the_80_percent_coverage_gate() -> None:
+    for name in ("pyproject.toml", "cli/pyproject.toml"):
+        addopts = tomllib.loads((ROOT / name).read_text(encoding="utf-8"))["tool"]["pytest"]["ini_options"]["addopts"]
+        match = re.search(r"--cov-fail-under=(\d+)", addopts)
+        assert match and int(match.group(1)) >= 80, name
+    check = (ROOT / "scripts" / "check.py").read_text(encoding="utf-8")
+    for step in ('"ruff", "check"', '"ruff", "format", "--check"', '"mypy"', "export_openapi.py", '"cli/tests"'):
+        assert step in check, step
+
+
+def test_lock_satisfies_every_declared_dependency() -> None:
+    locked: dict[str, set[Version]] = {}
+    for line in (ROOT / "requirements.lock").read_text(encoding="utf-8").splitlines():
+        if line and not line.startswith((" ", "#")):
+            pin = Requirement(line)
+            locked.setdefault(canonicalize_name(pin.name), set()).add(Version(next(iter(pin.specifier)).version))
+    stale = []
+    for manifest in ("pyproject.toml", "cli/pyproject.toml"):
+        project = tomllib.loads((ROOT / manifest).read_text(encoding="utf-8"))["project"]
+        extras = [item for items in project.get("optional-dependencies", {}).values() for item in items]
+        for requirement in map(Requirement, [*project["dependencies"], *extras]):
+            versions = locked.get(canonicalize_name(requirement.name), set())
+            if not any(requirement.specifier.contains(version, prereleases=True) for version in versions):
+                stale.append(str(requirement))
+
+    assert stale == [], f"requirements.lock does not satisfy {stale}; run: {LOCK_COMMAND}"
+
+
+def test_cli_wheel_declares_every_packaged_resource() -> None:
+    package_data = tomllib.loads((ROOT / "cli" / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["setuptools"][
+        "package-data"
+    ]["telegram_proxy_cli"]
+    tracked = subprocess.run(
+        ["git", "ls-files", "--", "cli/src/telegram_proxy_cli"], cwd=ROOT, capture_output=True, text=True, check=True
+    ).stdout.split()
+    resources = {
+        str(Path(path).relative_to("cli/src/telegram_proxy_cli")) for path in tracked if not path.endswith(".py")
+    }
+
+    assert resources == set(package_data), "List every non-Python CLI file in cli/pyproject.toml package-data."
+
+
+def test_compose_builds_on_the_bridge_network_and_publishes_on_loopback() -> None:
+    services = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))["services"]
+
+    assert "telegram-proxy" in services, "Downstream Compose stacks call http://telegram-proxy:4040."
+    for name, service in services.items():
+        # Compose v5 builds through Bake, which needs an interactive grant for build.network: host.
+        assert "network" not in service.get("build", {}), name
+        # Docker port rules bypass host firewalls such as ufw.
+        assert all(str(port).startswith("127.0.0.1:") for port in service.get("ports", [])), name
+
+
+def test_provider_provenance_is_per_request() -> None:
+    gateway = parse(SERVER / "gateway.py")
+    facade = next(node for node in gateway.body if isinstance(node, ast.ClassDef) and node.name == "TelegramGateway")
+    shared = {
+        node.attr
+        for node in ast.walk(facade)
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "self"
+        and re.search(r"last_(provider|fallback)", node.attr)
+    }
+
+    assert shared == set(), "meta.provider and meta.fallback_used belong to each request's GatewayResult."
+
+
+def test_telethon_pacer_calls_are_never_nested() -> None:
+    gateway = parse(SERVER / "gateway.py")
+    telethon = next(node for node in gateway.body if isinstance(node, ast.ClassDef) and node.name == "TelethonGateway")
+    methods = {node.name: node for node in telethon.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    pacer = {"_call", "_history_call"}
+
+    def self_calls(node: ast.AST) -> set[str]:
+        return {
+            sub.func.attr
+            for sub in ast.walk(node)
+            if isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Attribute)
+            and isinstance(sub.func.value, ast.Name)
+            and sub.func.value.id == "self"
+        }
+
+    paced = set(pacer)
+    while grown := {name for name, node in methods.items() if name not in paced and self_calls(node) & paced}:
+        paced |= grown
+    nested = []
+    for name, method in methods.items():
+        if name in pacer:
+            continue
+        local = {
+            node.name: node
+            for node in ast.walk(method)
+            if isinstance(node, ast.AsyncFunctionDef) and node is not method
+        }
+        for call in ast.walk(method):
+            if not (
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Attribute)
+                and isinstance(call.func.value, ast.Name)
+                and call.func.value.id == "self"
+                and call.func.attr in pacer
+            ):
+                continue
+            for argument in call.args:
+                inner = self_calls(argument)
+                if isinstance(argument, ast.Call) and isinstance(argument.func, ast.Name) and argument.func.id in local:
+                    inner |= self_calls(local[argument.func.id])
+                if inner & paced:
+                    nested.append(f"{name}:{call.lineno}")
+
+    # The pacer has a fixed number of slots; an awaitable that waits for another slot deadlocks once they run out.
+    assert nested == [], f"Never pass an awaitable that itself takes a pacer slot to _call/_history_call: {nested}"
+
+
+def test_request_paths_never_sleep_to_retry() -> None:
+    # Telethon already sleeps through flood waits up to flood_sleep_threshold and remembers longer deadlines only
+    # in memory, so a restart forgets them. Longer waits must surface as 429 with Retry-After, not a server sleep.
+    allowed = {("TelegramGateway", "_supervise_telethon"), ("TelegramGateway", "_poll_loop"), ("RequestPacer", "slot")}
+    sleeps = set()
+    for path in sorted(SERVER.glob("*.py")):
+        for cls in (node for node in parse(path).body if isinstance(node, ast.ClassDef)):
+            for function in (node for node in cls.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))):
+                if any(
+                    isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "sleep"
+                    for node in ast.walk(function)
+                ):
+                    sleeps.add((cls.name, function.name))
+
+    assert sleeps <= allowed, f"Only background loops and the pacer may sleep: {sorted(sleeps - allowed)}"

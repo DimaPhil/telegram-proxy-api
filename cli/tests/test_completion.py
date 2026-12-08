@@ -109,3 +109,21 @@ def test_shell_adapter_executes_real_candidate_command(shell: str, tmp_path: Pat
     assert result.returncode == 0, result.stderr
     assert "context" in result.stdout.splitlines()
     assert "search" in result.stdout.splitlines()
+
+
+def test_completion_stays_offline_and_never_reads_credentials(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import telegram_proxy_cli.main as cli_main
+
+    def forbidden(*_: object, **__: object) -> None:
+        raise AssertionError("Completion must not open the network or read credentials.")
+
+    monkeypatch.setattr(cli_main, "resolve_credentials", forbidden)
+    monkeypatch.setattr(cli_main, "ApiClient", forbidden)
+
+    assert main(["completion", "candidates", "--", "chats", ""]) == 0
+    assert "list" in capsys.readouterr().out.splitlines()
+    for shell in ("bash", "zsh", "fish"):
+        assert main(["completion", shell]) == 0
+        assert capsys.readouterr().out

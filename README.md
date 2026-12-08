@@ -83,6 +83,7 @@ make run
 ```
 
 The auth CLI stores the Telethon SQLite session under `TELEGRAM_SESSION_DIR/TELEGRAM_SESSION_NAME.session` with mode 0600, because it holds the account's authorization key. `TELEGRAM_SESSION_STRING` is imported only when that file does not exist yet; delete the file to re-import a new string.
+
 For local development, `.env.example` uses `./data/telegram` so `make auth` writes to a project-local directory instead of a root-owned path. Outside Docker the server binds `APP_HOST=127.0.0.1` by default and logs a warning when it listens on another interface without API authentication; FastAPI's `/docs`, `/redoc` and `/openapi.json` are disabled whenever authentication is on (the authenticated `/schema/openapi.json` remains).
 
 ## Important Session Rule
