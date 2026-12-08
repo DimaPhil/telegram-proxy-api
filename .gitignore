@@ -209,3 +209,6 @@ __marimo__/
 # Telegram proxy local state
 /data/
 .env.e2e
+
+# Personal coding-agent overrides (shared config lives in .claude/settings.json)
+.claude/settings.local.json

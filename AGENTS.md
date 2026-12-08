@@ -27,3 +27,10 @@
 - API and CLI release together from the same commit/version. Successful main CI triggers a GitHub release with the next minor version (`x.(y+1).0`); the release workflow also accepts a manual version. Do not commit automated version bumps or release from a feature branch.
 - Release artifacts include both Python distributions, checksums and the CLI installer. Test built wheels and bundled resources, not only editable installs. Do not merge, publish or deploy unless the user authorizes it.
 - Use one writer per area when delegating. Keep progress updates concise; report what passed and what remains unverified. Keep Markdown paragraphs on one physical line.
+
+## Agent setup
+
+- `AGENTS.md` files are the only instruction files for every runtime. Do not add `CLAUDE.md`, `.claude/CLAUDE.md` or `CLAUDE.local.md`: Claude Code skips `AGENTS.md` whenever one exists in the working directory or an ancestor. `tests/test_agent_config.py` enforces this for the repository.
+- `.claude/settings.json` denies agent reads of `.env`, `.env.e2e`, `.envrc`, `data/` and Telethon session files. The Claude (`Edit`/`Write`) and Codex (`apply_patch`) hooks run `scripts/guard_generated_files.py`, which refuses hand edits of generated files and prints the regeneration command. Both are cheap guards, not security boundaries. Keep shared agent config free of personal settings, allow-lists and secrets; personal overrides go in the ignored `.claude/settings.local.json`.
+- The `tg` skill your runtime loads globally is an installed release copy. In this repository read and edit `cli/src/telegram_proxy_cli/skills/tg/SKILL.md`, never `~/.agents/skills/tg` or `~/.claude/skills/tg`.
+- Runtime memory is evidence, not repository truth: verify it against current source, tests and GitHub. Record a verified, non-obvious trap in the same change, preferring a test or check over prose: server, routing and deployment traps in `docs/AGENT_CONTEXT.md`; CLI traps under a `## Pitfalls` heading in `cli/AGENTS.md`. PR, deployment and machine state stay out of the repository.
