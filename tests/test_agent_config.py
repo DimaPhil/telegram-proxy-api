@@ -22,7 +22,7 @@ SECRET_READS = {
     "Read(*.session)",
     "Read(*.session-journal)",
 }
-MARKDOWN_BLOCK = re.compile(r"^(#|[-*+] |\d+[.)] |\||>|<|```|~~~|    |\t)")
+MARKDOWN_BLOCK = re.compile(r"^( {0,3}[-*+] | {0,3}\d+[.)] |#|\||>|<|```|~~~|    |\t)")
 
 
 def run_guard(payload: str) -> subprocess.CompletedProcess[str]:
@@ -98,14 +98,14 @@ def test_runtime_hooks_run_the_guard() -> None:
 def test_agents_md_is_the_only_instruction_file() -> None:
     # Claude Code skips AGENTS.md whenever one of these exists in the working directory or an ancestor.
     tracked = subprocess.run(
-        ["git", "ls-files", "--", "*CLAUDE.md", "*CLAUDE.local.md"],
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*CLAUDE.md", "*CLAUDE.local.md"],
         cwd=ROOT,
         capture_output=True,
         text=True,
         check=True,
     ).stdout.split()
 
-    assert tracked == []
+    assert tracked == [], "Put instructions in AGENTS.md; Claude Code skips AGENTS.md when a CLAUDE.md exists."
     assert not any((ROOT / name).exists() for name in ("CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"))
 
 
@@ -114,16 +114,24 @@ def test_shared_agent_config_denies_secrets_and_holds_no_personal_settings() -> 
 
     assert set(claude) <= {"$schema", "permissions", "hooks"}
     assert set(claude["permissions"]) == {"deny"}, "Personal allow-lists go in .claude/settings.local.json."
-    assert set(claude["permissions"]["deny"]) == SECRET_READS
+    assert set(claude["permissions"]["deny"]) == SECRET_READS, (
+        "Shared config only denies secret reads; update SECRET_READS deliberately for a new secret location."
+    )
     assert ".claude/settings.local.json" in (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
 
 
 def test_markdown_paragraphs_are_single_lines() -> None:
     tracked = subprocess.run(
-        ["git", "ls-files", "--", "*.md"], cwd=ROOT, capture_output=True, text=True, check=True
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.md"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
     ).stdout.split()
     wrapped = []
     for name in tracked:
+        if not (ROOT / name).is_file():
+            continue
         lines = (ROOT / name).read_text(encoding="utf-8").splitlines()
         start = lines.index("---", 1) + 1 if lines[:1] == ["---"] else 0
         fenced = False

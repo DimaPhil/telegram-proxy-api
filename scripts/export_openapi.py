@@ -27,7 +27,9 @@ def main() -> int:
     expected = contract()
     if args.check:
         if not TARGET.exists() or TARGET.read_text() != expected:
-            parser.exit(1, "API/CLI contract drift: run python scripts/export_openapi.py and review CLI coverage.\n")
+            parser.exit(
+                1, "API/CLI contract drift: run .venv/bin/python scripts/export_openapi.py and review CLI coverage.\n"
+            )
     else:
         TARGET.parent.mkdir(parents=True, exist_ok=True)
         TARGET.write_text(expected)

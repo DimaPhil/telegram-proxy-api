@@ -28,6 +28,33 @@ LOCK_COMMAND = (
 # The owner-authorized exception to read-only: join a public channel, then mute and archive it.
 JOIN_ROUTE = ("POST", "/chats/{chat_id}/join")
 JOIN_REQUESTS = {"JoinChannelRequest", "UpdateNotifySettingsRequest", "EditPeerFoldersRequest"}
+# Telethon requests are classified by name: Get* reads. A reviewed read without that prefix goes here with a reason.
+READ_REQUESTS_NOT_NAMED_GET: set[str] = set()
+# Get*-named requests that change state: pressing an inline button, incrementing view counters.
+WRITE_REQUESTS_NAMED_GET = {"GetBotCallbackAnswerRequest", "GetMessagesViewsRequest"}
+# Telethon client and message/dialog helpers that change account state; none may appear in the server.
+WRITE_METHODS = {
+    "archive",
+    "click",
+    "delete",
+    "delete_dialog",
+    "delete_messages",
+    "edit",
+    "edit_folder",
+    "edit_message",
+    "forward_messages",
+    "forward_to",
+    "mark_read",
+    "pin",
+    "pin_message",
+    "reply",
+    "send_file",
+    "send_message",
+    "send_read_acknowledge",
+    "unpin",
+    "unpin_message",
+}
+CLIENT_NAMES = {"client", "_client"}
 # High-level TelegramClient members the gateway may touch. Add only methods that cannot change account state.
 TELETHON_CLIENT_MEMBERS = {
     "add_event_handler",
@@ -95,7 +122,7 @@ def test_readme_lists_every_operation() -> None:
         for route in app.routes
         if isinstance(route, APIRoute) and route.include_in_schema
         for method in sorted(route.methods - {"HEAD"})
-        if f"`{method} {route.path}" not in readme
+        if not re.search(rf"`{re.escape(method)} {re.escape(route.path)}(`|\?)", readme)
     ]
 
     assert missing == [], "Add these operations to the README API Surface list."
@@ -103,7 +130,8 @@ def test_readme_lists_every_operation() -> None:
 
 def test_telethon_requests_are_reads_except_the_join() -> None:
     imported: dict[str, Path] = {}
-    for path in sorted(SERVER.glob("*.py")):
+    aliases: dict[str, str] = {}
+    for path in sorted(SERVER.rglob("*.py")):
         for node in ast.walk(parse(path)):
             if isinstance(node, ast.Import):
                 assert not any(alias.name.startswith("telethon.tl.functions") for alias in node.names), path
@@ -112,32 +140,66 @@ def test_telethon_requests_are_reads_except_the_join() -> None:
                 assert not (node.module in {"telethon", "telethon.tl"} and "functions" in names), path
                 if node.module.startswith("telethon.tl.functions"):
                     imported.update(dict.fromkeys(names, path))
-    writes = {name for name in imported if not name.startswith("Get")}
+                    aliases.update({alias.asname: alias.name for alias in node.names if alias.asname})
+    writes = {name for name in imported if not name.startswith("Get") and name not in READ_REQUESTS_NOT_NAMED_GET} | (
+        set(imported) & WRITE_REQUESTS_NAMED_GET
+    )
 
-    assert writes <= JOIN_REQUESTS, f"Telethon write requests are limited to the join: {sorted(writes - JOIN_REQUESTS)}"
+    assert writes <= JOIN_REQUESTS, (
+        f"Unreviewed Telethon request(s) {sorted(writes - JOIN_REQUESTS)}. A read goes in READ_REQUESTS_NOT_NAMED_GET "
+        "with a reason; a write needs the owner's approval, so do not extend JOIN_REQUESTS."
+    )
+    elsewhere = {name for name, path in imported.items() if name in JOIN_REQUESTS and path.name != "gateway.py"}
+    assert elsewhere == set(), f"Join, mute and archive requests belong to TelethonGateway.join_chat: {elsewhere}"
     gateway = parse(SERVER / "gateway.py")
     owner = enclosing(gateway)
     used_outside_join = {
-        node.id
+        aliases.get(node.id, node.id)
         for node in ast.walk(gateway)
-        if isinstance(node, ast.Name) and node.id in JOIN_REQUESTS and owner.get(node) not in {None, "join_chat"}
+        if isinstance(node, ast.Name)
+        and aliases.get(node.id, node.id) in JOIN_REQUESTS
+        and owner.get(node) not in {None, "join_chat"}
     }
     assert used_outside_join == set(), "Join, mute and archive requests belong to TelethonGateway.join_chat only."
 
 
+def server_trees() -> list[tuple[Path, ast.Module]]:
+    # auth_cli.py is the interactive login tool; it legitimately sends the login code.
+    return [(path, parse(path)) for path in sorted(SERVER.rglob("*.py")) if path.name != "auth_cli.py"]
+
+
+def on_client(node: ast.Attribute) -> bool:
+    value = node.value
+    return (isinstance(value, ast.Attribute) and value.attr in CLIENT_NAMES) or (
+        isinstance(value, ast.Name) and value.id in CLIENT_NAMES
+    )
+
+
 def test_telethon_client_members_are_allowlisted() -> None:
     used = {
-        node.attr
-        for node in ast.walk(parse(SERVER / "gateway.py"))
-        if isinstance(node, ast.Attribute)
-        and (
-            (isinstance(node.value, ast.Attribute) and node.value.attr == "client")
-            or (isinstance(node.value, ast.Name) and node.value.id == "client")
-        )
+        f"{path.name}:{node.attr}"
+        for path, tree in server_trees()
+        if path.name != "bot_client.py"  # its _client is httpx; test_bot_api_methods_are_reads covers it
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute) and on_client(node) and node.attr not in TELETHON_CLIENT_MEMBERS
     }
 
-    assert used <= TELETHON_CLIENT_MEMBERS, (
-        f"Unreviewed TelegramClient members: {sorted(used - TELETHON_CLIENT_MEMBERS)}"
+    assert used == set(), (
+        f"Unreviewed TelegramClient members {sorted(used)}. Add only methods that cannot change account state."
+    )
+
+
+def test_no_telethon_write_helpers_are_called() -> None:
+    calls = {
+        f"{path.name}:{node.lineno}:{node.func.attr}"
+        for path, tree in server_trees()
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in WRITE_METHODS
+    }
+
+    assert calls == set(), (
+        f"Write helpers {sorted(calls)} would send, edit, delete, mark read, press buttons or archive. "
+        "The API is read-only except chats_join."
     )
 
 
@@ -147,10 +209,7 @@ def test_entity_lookups_stay_in_the_resolution_helpers() -> None:
     callers = {
         owner.get(node, "<module>")
         for node in ast.walk(gateway)
-        if isinstance(node, ast.Attribute)
-        and node.attr in {"get_entity", "get_input_entity"}
-        and isinstance(node.value, ast.Attribute)
-        and node.value.attr == "client"
+        if isinstance(node, ast.Attribute) and node.attr in {"get_entity", "get_input_entity"} and on_client(node)
     }
 
     assert callers <= ENTITY_LOOKUP_FUNCTIONS, (
@@ -167,14 +226,26 @@ def test_bot_api_methods_are_reads() -> None:
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
             and node.func.attr in {"_call", "_object"}
-            and node.args
         ):
             continue
-        method = node.args[0]
+        keyword = next((kw.value for kw in node.keywords if kw.arg == "method"), None)
+        method = node.args[0] if node.args else keyword
+        assert method is not None, f"Bot API call without a method name (line {node.lineno})"
         if isinstance(method, ast.Constant):
-            assert isinstance(method.value, str) and method.value.startswith("get"), method.value
+            assert isinstance(method.value, str) and method.value.startswith("get"), (
+                f"Bot API call {method.value!r}: the Bot client is read-only get* methods; it never sends, "
+                "acts as the bot or deletes webhooks (operators remove webhooks themselves)."
+            )
         else:
             assert owner.get(node) == "_object", f"Bot API method must be a literal get* name (line {node.lineno})"
+    url_users = {
+        owner.get(node)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute) and node.attr == "_url" and isinstance(node.ctx, ast.Load)
+    }
+    assert url_users <= {"_call", "open_file", None}, (
+        f"Only _call (literal get* methods) and open_file may build Bot API URLs, not {sorted(map(str, url_users))}"
+    )
 
 
 def test_cli_imports_only_stdlib_httpx_and_itself() -> None:
@@ -201,7 +272,10 @@ def test_api_and_cli_release_with_one_version() -> None:
         for name in ("pyproject.toml", "cli/pyproject.toml")
     }
 
-    assert len(versions) == 1, "Release stamps both versions in the build checkout; never bump them in a commit."
+    assert versions == {"0.1.0"}, (
+        "The release workflow stamps the version from the tag in its build checkout; keep 0.1.0 in both manifests "
+        "and never commit a version bump."
+    )
 
 
 def test_both_suites_keep_the_80_percent_coverage_gate() -> None:
@@ -237,7 +311,11 @@ def test_cli_wheel_declares_every_packaged_resource() -> None:
         "package-data"
     ]["telegram_proxy_cli"]
     tracked = subprocess.run(
-        ["git", "ls-files", "--", "cli/src/telegram_proxy_cli"], cwd=ROOT, capture_output=True, text=True, check=True
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "cli/src/telegram_proxy_cli"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
     ).stdout.split()
     resources = {
         str(Path(path).relative_to("cli/src/telegram_proxy_cli")) for path in tracked if not path.endswith(".py")
@@ -252,21 +330,31 @@ def test_compose_builds_on_the_bridge_network_and_publishes_on_loopback() -> Non
     assert "telegram-proxy" in services, "Downstream Compose stacks call http://telegram-proxy:4040."
     for name, service in services.items():
         # Compose v5 builds through Bake, which needs an interactive grant for build.network: host.
-        assert "network" not in service.get("build", {}), name
-        # Docker port rules bypass host firewalls such as ufw.
-        assert all(str(port).startswith("127.0.0.1:") for port in service.get("ports", [])), name
+        assert "network" not in service.get("build", {}), f"{name}: build.network breaks Compose v5 Bake builds."
+        # Docker port rules bypass host firewalls such as ufw; host networking would bypass the loopback binding.
+        assert all(str(port).startswith("127.0.0.1:") for port in service.get("ports", [])), (
+            f"{name}: publish on 127.0.0.1 only; Docker port rules bypass host firewalls such as ufw."
+        )
+        assert "network_mode" not in service, f"{name}: host networking bypasses the loopback-only port binding."
+    assert "${PORT:-4040}" in str(services["telegram-proxy"]["ports"]), "Downstream stacks call port 4040 by default."
 
 
 def test_provider_provenance_is_per_request() -> None:
     gateway = parse(SERVER / "gateway.py")
     facade = next(node for node in gateway.body if isinstance(node, ast.ClassDef) and node.name == "TelegramGateway")
-    shared = {
-        node.attr
+    targets = [
+        target
         for node in ast.walk(facade)
-        if isinstance(node, ast.Attribute)
-        and isinstance(node.value, ast.Name)
-        and node.value.id == "self"
-        and re.search(r"last_(provider|fallback)", node.attr)
+        if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign))
+        for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
+    ]
+    shared = {
+        target.attr
+        for target in targets
+        if isinstance(target, ast.Attribute)
+        and isinstance(target.value, ast.Name)
+        and target.value.id == "self"
+        and re.search(r"(^|_)(provider|fallback)", target.attr)
     }
 
     assert shared == set(), "meta.provider and meta.fallback_used belong to each request's GatewayResult."
@@ -309,10 +397,11 @@ def test_telethon_pacer_calls_are_never_nested() -> None:
                 and call.func.attr in pacer
             ):
                 continue
-            for argument in call.args:
+            for argument in [*call.args, *(keyword.value for keyword in call.keywords)]:
                 inner = self_calls(argument)
-                if isinstance(argument, ast.Call) and isinstance(argument.func, ast.Name) and argument.func.id in local:
-                    inner |= self_calls(local[argument.func.id])
+                for sub in ast.walk(argument):
+                    if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in local:
+                        inner |= self_calls(local[sub.func.id])
                 if inner & paced:
                     nested.append(f"{name}:{call.lineno}")
 
@@ -323,15 +412,74 @@ def test_telethon_pacer_calls_are_never_nested() -> None:
 def test_request_paths_never_sleep_to_retry() -> None:
     # Telethon already sleeps through flood waits up to flood_sleep_threshold and remembers longer deadlines only
     # in memory, so a restart forgets them. Longer waits must surface as 429 with Retry-After, not a server sleep.
-    allowed = {("TelegramGateway", "_supervise_telethon"), ("TelegramGateway", "_poll_loop"), ("RequestPacer", "slot")}
+    allowed = {("gateway", "_supervise_telethon"), ("gateway", "_poll_loop"), ("pacing", "slot")}
     sleeps = set()
-    for path in sorted(SERVER.glob("*.py")):
-        for cls in (node for node in parse(path).body if isinstance(node, ast.ClassDef)):
-            for function in (node for node in cls.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))):
-                if any(
-                    isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "sleep"
-                    for node in ast.walk(function)
-                ):
-                    sleeps.add((cls.name, function.name))
+    for path in sorted(SERVER.rglob("*.py")):
+        tree = parse(path)
+        owner = enclosing(tree)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and (
+                (isinstance(node.func, ast.Attribute) and node.func.attr == "sleep")
+                or (isinstance(node.func, ast.Name) and node.func.id == "sleep")
+            ):
+                sleeps.add((path.stem, owner.get(node, "<module>")))
 
-    assert sleeps <= allowed, f"Only background loops and the pacer may sleep: {sorted(sleeps - allowed)}"
+    assert sleeps <= allowed, (
+        f"Only background loops and the pacer may sleep: {sorted(sleeps - allowed)}. "
+        "Surface longer flood waits as 429 with Retry-After; do not retry or sleep in a request path."
+    )
+    threshold = Settings.model_fields["telegram_flood_sleep_threshold"].default
+    assert threshold <= 5, "Raising the default flood_sleep_threshold makes every request wait out longer floods."
+
+
+def test_telethon_rpcs_go_through_the_pacer() -> None:
+    gateway = parse(SERVER / "gateway.py")
+    telethon = next(node for node in gateway.body if isinstance(node, ast.ClassDef) and node.name == "TelethonGateway")
+    # Lifecycle calls run before requests are served; downloads hold _download_limiter for the whole transfer.
+    unpaced_allowed = {"start", "reconnect", "_download_chunks"}
+
+    def on_self_client(node: ast.AST) -> bool:
+        return (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "self"
+            and node.attr in CLIENT_NAMES
+        )
+
+    unpaced = []
+    for method in telethon.body:
+        if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)) or method.name in unpaced_allowed:
+            continue
+        paced: set[int] = set()
+        helpers: set[str] = set()
+        for call in ast.walk(method):
+            if (
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Attribute)
+                and isinstance(call.func.value, ast.Name)
+                and call.func.value.id == "self"
+                and call.func.attr in {"_call", "_history_call"}
+            ):
+                for argument in [*call.args, *(keyword.value for keyword in call.keywords)]:
+                    for sub in ast.walk(argument):
+                        paced.add(id(sub))
+                        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
+                            helpers.add(sub.func.id)
+        for inner in ast.walk(method):
+            if (
+                isinstance(inner, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and inner is not method
+                and inner.name in helpers
+            ):
+                paced |= {id(sub) for sub in ast.walk(inner)}
+        for call in ast.walk(method):
+            if isinstance(call, ast.Call) and id(call) not in paced:
+                if on_self_client(call.func) or (
+                    isinstance(call.func, ast.Attribute) and on_self_client(call.func.value)
+                ):
+                    unpaced.append(f"{method.name}:{call.lineno}")
+
+    assert unpaced == [], (
+        f"Telethon RPCs outside self._call/_history_call: {unpaced}. The pacer bounds concurrency and spacing on the "
+        "owner's personal account and maps flood waits to 429 and revoked sessions to 503."
+    )

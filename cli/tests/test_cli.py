@@ -417,7 +417,10 @@ def test_every_friendly_command_is_in_the_skill_or_exempt() -> None:
         if command not in SKILL_UNDOCUMENTED and not re.search(rf"\btg {' '.join(command)}\b", skill)
     }
 
-    assert missing == set(), "Add a `tg ...` example to skills/tg/SKILL.md or list the command in SKILL_UNDOCUMENTED."
+    assert missing == set(), (
+        "Add a runnable `tg ...` example to skills/tg/SKILL.md; agents outside this repo learn commands only from it. "
+        "SKILL_UNDOCUMENTED is for commands the owner chose to leave out."
+    )
     assert all(command in COMMANDS.values() for command in SKILL_UNDOCUMENTED)
 
 
