@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -13,6 +14,15 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 GUARD = ROOT / "scripts" / "guard_generated_files.py"
 OPENAPI = "cli/src/telegram_proxy_cli/openapi.json"
+SECRET_READS = {
+    "Read(.env)",
+    "Read(.env.e2e)",
+    "Read(.envrc)",
+    "Read(data/**)",
+    "Read(*.session)",
+    "Read(*.session-journal)",
+}
+MARKDOWN_BLOCK = re.compile(r"^( {0,3}[-*+] | {0,3}\d+[.)] |#|\||>|<|```|~~~|    |\t)")
 
 
 def run_guard(payload: str) -> subprocess.CompletedProcess[str]:
@@ -83,18 +93,56 @@ def test_runtime_hooks_run_the_guard() -> None:
         (hook,) = entry["hooks"]
         assert hook["type"] == "command"
         assert "scripts/guard_generated_files.py" in hook["command"]
-    assert "Read(.env)" in claude["permissions"]["deny"]
 
 
 def test_agents_md_is_the_only_instruction_file() -> None:
     # Claude Code skips AGENTS.md whenever one of these exists in the working directory or an ancestor.
     tracked = subprocess.run(
-        ["git", "ls-files", "--", "*CLAUDE.md", "*CLAUDE.local.md"],
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*CLAUDE.md", "*CLAUDE.local.md"],
         cwd=ROOT,
         capture_output=True,
         text=True,
         check=True,
     ).stdout.split()
 
-    assert tracked == []
+    assert tracked == [], "Put instructions in AGENTS.md; Claude Code skips AGENTS.md when a CLAUDE.md exists."
     assert not any((ROOT / name).exists() for name in ("CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"))
+
+
+def test_shared_agent_config_denies_secrets_and_holds_no_personal_settings() -> None:
+    claude = json.loads((ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
+
+    assert set(claude) <= {"$schema", "permissions", "hooks"}
+    assert set(claude["permissions"]) == {"deny"}, "Personal allow-lists go in .claude/settings.local.json."
+    assert set(claude["permissions"]["deny"]) == SECRET_READS, (
+        "Shared config only denies secret reads; update SECRET_READS deliberately for a new secret location."
+    )
+    assert ".claude/settings.local.json" in (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+
+
+def test_markdown_paragraphs_are_single_lines() -> None:
+    tracked = subprocess.run(
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", "*.md"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split()
+    wrapped = []
+    for name in tracked:
+        if not (ROOT / name).is_file():
+            continue
+        lines = (ROOT / name).read_text(encoding="utf-8").splitlines()
+        start = lines.index("---", 1) + 1 if lines[:1] == ["---"] else 0
+        fenced = False
+        for number in range(start, len(lines)):
+            line, previous = lines[number], lines[number - 1] if number > start else ""
+            if line.lstrip().startswith(("```", "~~~")):
+                fenced = not fenced
+                continue
+            if fenced or not line.strip() or not previous.strip() or MARKDOWN_BLOCK.match(line):
+                continue
+            if not previous.lstrip().startswith(("```", "~~~")):
+                wrapped.append(f"{name}:{number + 1}")
+
+    assert wrapped == [], "Keep each Markdown paragraph on one physical line; join or separate these lines."

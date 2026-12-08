@@ -1261,6 +1261,10 @@ class TelethonGateway:
             return await self._call(awaitable)
 
     async def _call(self, awaitable: Any) -> Any:
+        """Run one Telethon RPC through the pacer and error mapping; every request-path RPC must go through here.
+
+        Never pass an awaitable that itself calls _call or _history_call: with one free slot that deadlocks.
+        """
         async with self._pacer.slot():
             return await self._translate_errors(awaitable)
 
@@ -1911,6 +1915,8 @@ class TelegramGateway:
                         hosted = self.settings.telegram_bot_api_base_url.rstrip("/") == "https://api.telegram.org"
                         if not hosted or item.size_bytes is None or item.size_bytes <= 20 * 1024 * 1024:
                             file = await self.bot.get_file(str(media["file_id"]))
+                            # Recheck after every await: a concurrent revoke, edit, deletion, 401 or 429 can
+                            # invalidate the selected message before the stream is handed out.
                             if self._cached_message(chat_ref, message_id) == raw:
                                 chunks = await self.bot.open_file(str(file["file_path"]))
                                 accepted = False

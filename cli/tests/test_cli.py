@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import patch
@@ -400,6 +401,27 @@ def test_skill_documented_examples_parse() -> None:
     assert len(examples) >= 8
     for example in examples:
         parser.parse_args(shlex.split(example)[1:])
+
+
+# Friendly commands the bundled skill deliberately leaves to `tg operations list` and `--help`.
+SKILL_UNDOCUMENTED = {("health",), ("contacts", "list")}
+
+
+def test_every_friendly_command_is_in_the_skill_or_exempt() -> None:
+    from importlib.resources import files
+
+    skill = files("telegram_proxy_cli").joinpath("skills", "tg", "SKILL.md").read_text()
+    missing = {
+        command
+        for command in COMMANDS.values()
+        if command not in SKILL_UNDOCUMENTED and not re.search(rf"\btg {' '.join(command)}\b", skill)
+    }
+
+    assert missing == set(), (
+        "Add a runnable `tg ...` example to skills/tg/SKILL.md; agents outside this repo learn commands only from it. "
+        "SKILL_UNDOCUMENTED is for commands the owner chose to leave out."
+    )
+    assert all(command in COMMANDS.values() for command in SKILL_UNDOCUMENTED)
 
 
 def test_new_download_is_detected_from_schema() -> None:
