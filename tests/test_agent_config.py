@@ -112,7 +112,9 @@ def test_agents_md_is_the_only_instruction_file() -> None:
 def test_shared_agent_config_denies_secrets_and_holds_no_personal_settings() -> None:
     claude = json.loads((ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
 
-    assert set(claude) <= {"$schema", "permissions", "hooks"}
+    assert set(claude) <= {"$schema", "attribution", "permissions", "hooks"}
+    # Shared policy: Claude Code adds no Co-Authored-By trailer or generated-with PR line here.
+    assert claude.get("attribution") == {"commit": "", "pr": ""}
     assert set(claude["permissions"]) == {"deny"}, "Personal allow-lists go in .claude/settings.local.json."
     assert set(claude["permissions"]["deny"]) == SECRET_READS, (
         "Shared config only denies secret reads; update SECRET_READS deliberately for a new secret location."
