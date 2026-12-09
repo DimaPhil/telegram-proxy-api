@@ -27,12 +27,19 @@ PLUGIN = ROOT / "evals" / "tg-skill"
 SKILL = ROOT / "cli" / "src" / "telegram_proxy_cli" / "skills" / "tg"
 
 
-def render_help(real_tg: str) -> dict[str, str]:
-    """Help text for every command and group, plus the operation catalog, keyed by the words before --help."""
-    from telegram_proxy_cli.catalog import COMMANDS, operations
+def command_words() -> set[tuple[str, ...]]:
+    """Every command and command group the real CLI accepts; the stub refuses anything else."""
+    from telegram_proxy_cli.catalog import COMMANDS
 
     commands = {(), ("operations",), ("auth-status",), ("login",), ("logout",), ("skill",)}
-    commands |= {command[:1] for command in COMMANDS.values()} | set(COMMANDS.values())
+    return commands | {command[:1] for command in COMMANDS.values()} | set(COMMANDS.values())
+
+
+def render_help(real_tg: str) -> dict[str, str]:
+    """Help text for every command and group, plus the operation catalog, keyed by the words before --help."""
+    from telegram_proxy_cli.catalog import operations
+
+    commands = command_words()
     rendered: dict[str, str] = {}
 
     def run(*args: str) -> str:

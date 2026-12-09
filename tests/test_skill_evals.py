@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -34,10 +35,35 @@ def front_matter(path: Path) -> tuple[dict[str, object], str]:
     return yaml.safe_load(match.group(1)) or {}, match.group(2).strip()
 
 
+@pytest.fixture(scope="module", autouse=True)
+def stub(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A copy of the stub with the command set and catalog the runner renders, built in-process (no CLI runs)."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        from skill_evals import command_words
+    finally:
+        sys.path.pop(0)
+    from telegram_proxy_cli.catalog import COMMANDS, operations
+
+    directory = tmp_path_factory.mktemp("stub")
+    shutil.copy(PLUGIN / "stubs" / "tg", directory / "tg")
+    catalog = [
+        {"id": item.id, "method": item.method, "path": item.path, "command": list(COMMANDS[(item.method, item.path)])}
+        for item in operations()
+    ]
+    rendered = {" ".join(words): "usage: tg ..." for words in command_words()} | {
+        "operations list": json.dumps(catalog)
+    }
+    (directory / ".help.json").write_text(json.dumps(rendered), encoding="utf-8")
+    STUB[0] = directory / "tg"
+    return STUB[0]
+
+
+STUB: list[Path] = [PLUGIN / "stubs" / "tg"]
+
+
 def run_stub(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [sys.executable, str(PLUGIN / "stubs" / "tg"), *args], capture_output=True, text=True, check=False
-    )
+    return subprocess.run([sys.executable, str(STUB[0]), *args], capture_output=True, text=True, check=False)
 
 
 def test_suite_has_the_expected_cases() -> None:
