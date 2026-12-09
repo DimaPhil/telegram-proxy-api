@@ -1,0 +1,5 @@
+{
+  "name": "tg-skill-eval",
+  "version": "0.0.0",
+  "description": "Eval harness for the tg skill; scripts/skill_evals.py copies the skill in before each run."
+}

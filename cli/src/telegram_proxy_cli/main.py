@@ -6,9 +6,10 @@ import json
 import math
 import os
 import sys
+from collections.abc import Callable
 from importlib.metadata import version
 from pathlib import Path
-from typing import Callable, Never, cast
+from typing import Never, cast
 
 from .catalog import COMMANDS, Json, JsonObject, Operation, object_value, operations, parameter_type
 from .client import ApiClient

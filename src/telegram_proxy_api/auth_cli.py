@@ -34,9 +34,10 @@ async def _authenticate() -> None:
         await client.disconnect()
         return
 
-    phone = input("Telegram phone number (international format): ").strip()
+    # Blocking prompts on purpose: in a worker thread, Ctrl+C would wait for Enter while asyncio joins the thread.
+    phone = input("Telegram phone number (international format): ").strip()  # noqa: ASYNC250
     await client.send_code_request(phone)
-    code = input("Telegram login code: ").strip()
+    code = input("Telegram login code: ").strip()  # noqa: ASYNC250
     try:
         await client.sign_in(phone=phone, code=code)
     except SessionPasswordNeededError:

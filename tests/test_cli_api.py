@@ -48,7 +48,7 @@ def test_cli_calls_every_api_operation(tmp_path):
                     # The server ended the stream, so the client reports it after printing the events.
                     with pytest.raises(CliError, match="closed by server: done"):
                         for item in client.stream_events(operation, params):
-                            events.append(item)
+                            events.append(item)  # noqa: PERF402 keeps the items read before the raise
                     assert events == [
                         {"event": "ready", "data": {}},
                         {

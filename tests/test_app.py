@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.requests import ClientDisconnect
 
 from telegram_proxy_api.app import build_content_disposition, create_app
 from telegram_proxy_api.config import Settings
@@ -468,7 +469,7 @@ async def test_stream_closes_upstream_when_response_start_fails():
         return {"type": "http.disconnect"}
 
     response = ClosingStreamingResponse(stream)
-    with pytest.raises(Exception):
+    with pytest.raises(ClientDisconnect):
         await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
     assert stream.closed
 

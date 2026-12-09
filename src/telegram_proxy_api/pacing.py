@@ -6,8 +6,12 @@ import asyncio
 import math
 import time
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+
+
+def _monotonic() -> float:
+    return time.monotonic()  # looked up per call, so a patched time.monotonic still applies
 
 
 class RequestPacer:
@@ -33,14 +37,15 @@ class RequestPacer:
 class SlidingWindowBudget:
     """Allow at most `limit` events per rolling `window` seconds."""
 
-    def __init__(self, limit: int, window: float) -> None:
+    def __init__(self, limit: int, window: float, *, clock: Callable[[], float] = _monotonic) -> None:
         self._limit = limit
         self._window = window
+        self._clock = clock
         self._events: deque[float] = deque()
 
     def reserve(self) -> int:
         """Record an event and return 0, or return the seconds until one is allowed."""
-        now = time.monotonic()
+        now = self._clock()
         while self._events and now - self._events[0] >= self._window:
             self._events.popleft()
         if len(self._events) >= self._limit:
@@ -52,9 +57,10 @@ class SlidingWindowBudget:
 class ExpiringKeys:
     """Keys that expire after `ttl` seconds, bounded to `limit` entries (oldest evicted first)."""
 
-    def __init__(self, ttl: float, limit: int) -> None:
+    def __init__(self, ttl: float, limit: int, *, clock: Callable[[], float] = _monotonic) -> None:
         self._ttl = ttl
         self._limit = limit
+        self._clock = clock
         self._expires: dict[str, float] = {}
 
     def __len__(self) -> int:
@@ -66,7 +72,7 @@ class ExpiringKeys:
         expires = self._expires.get(key)
         if expires is None:
             return False
-        if expires > time.monotonic():
+        if expires > self._clock():
             return True
         del self._expires[key]
         return False
@@ -74,7 +80,7 @@ class ExpiringKeys:
     def add(self, key: str) -> None:
         if self._ttl <= 0:
             return
-        now = time.monotonic()
+        now = self._clock()
         self._expires.pop(key, None)
         if len(self._expires) >= self._limit:
             self._expires = {item: expires for item, expires in self._expires.items() if expires > now}

@@ -90,10 +90,14 @@ def safe_telegram_dict(value: Any) -> dict[str, Any]:
     if hasattr(value, "to_dict"):
         raw = value.to_dict()
         if isinstance(raw, dict):
-            return _sanitize_json_value(raw)
+            return _sanitize_mapping(raw)
     if isinstance(value, dict):
-        return _sanitize_json_value(value)
+        return _sanitize_mapping(value)
     return {}
+
+
+def _sanitize_mapping(value: dict[Any, Any]) -> dict[str, Any]:
+    return {str(key): _sanitize_json_value(item) for key, item in value.items()}
 
 
 def _sanitize_json_value(value: Any) -> Any:
@@ -111,7 +115,7 @@ def _sanitize_json_value(value: Any) -> Any:
     if isinstance(value, datetime | date):
         return value
     if isinstance(value, dict):
-        return {str(key): _sanitize_json_value(item) for key, item in value.items()}
+        return _sanitize_mapping(value)
     if isinstance(value, list | tuple | set):
         return [_sanitize_json_value(item) for item in value]
     if hasattr(value, "to_dict"):
@@ -174,7 +178,7 @@ def display_name(entity: Any) -> str | None:
     try:
         name = utils.get_display_name(entity)
         if name:
-            return name
+            return str(name)
     except Exception:
         pass
 

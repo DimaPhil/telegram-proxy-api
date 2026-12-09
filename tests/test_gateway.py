@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import time
 from datetime import UTC, datetime, timedelta
@@ -437,7 +438,7 @@ async def test_search_passes_query_and_until_bound_to_telegram(gateway, fake_cli
     fake_client.search_messages = [dated_message(3, day=3, sender_id=300)]
     until = datetime(2026, 5, 4, tzinfo=UTC)
 
-    messages, meta = await gateway.search_messages(
+    messages, _meta = await gateway.search_messages(
         query="plans", chat_ref="200", page=1, page_size=5, filters=MessageFilter(until=until)
     )
 
@@ -801,7 +802,7 @@ async def test_request_pacer_bounds_concurrency_and_spaces_starts():
     await asyncio.gather(*(operation() for _ in range(3)))
 
     assert peak == 1
-    assert all(later - earlier >= 0.015 for earlier, later in zip(starts, starts[1:]))
+    assert all(later - earlier >= 0.015 for earlier, later in itertools.pairwise(starts))
 
 
 @pytest.mark.asyncio

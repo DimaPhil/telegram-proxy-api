@@ -1,14 +1,10 @@
 from __future__ import annotations
 
-from typing import TypeVar
-
 from starlette.responses import StreamingResponse
 from starlette.types import Receive, Scope, Send
 
 from .gateway import GatewayResult
 from .models import ApiResponse, ResponseMeta
-
-T = TypeVar("T")
 
 
 class ClosingStreamingResponse(StreamingResponse):
@@ -23,7 +19,7 @@ class ClosingStreamingResponse(StreamingResponse):
                 await close()
 
 
-def api_response(data: T | GatewayResult[T], *, meta: ResponseMeta | None = None) -> ApiResponse[T]:
+def api_response[T](data: T | GatewayResult[T], *, meta: ResponseMeta | None = None) -> ApiResponse[T]:
     if isinstance(data, GatewayResult):
         return ApiResponse(data=data.data, meta=data.meta)
     return ApiResponse(data=data, meta=meta or ResponseMeta())

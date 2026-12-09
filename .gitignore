@@ -212,3 +212,4 @@ __marimo__/
 
 # Personal coding-agent overrides (shared config lives in .claude/settings.json)
 .claude/settings.local.json
+mutants/

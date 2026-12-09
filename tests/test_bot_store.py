@@ -284,3 +284,116 @@ def test_legacy_cursor_without_epoch_timestamp_resets_conservatively(store):
     store._db.commit()
     assert store.prepare_poll()
     assert store.next_update_offset() is None
+
+
+# Golden values written by the current cache format. A change to key derivation, record encryption or index hashing
+# makes existing caches unreadable, so it must be a deliberate format bump, not a side effect.
+GOLDEN_CONNECTION_INDEX = "4a63954d47771fad7741cd3b580609df1a129f97cec417bfa5bd02b9e657885f"
+GOLDEN_RECORD = (
+    "0e7b6f92c8c8f3e149b2973f73d24f43753147f720a655da94e685fc73a6bb4b644751b7f066bc8b5bcf3d6250d81f7c7528a0141302576068"
+    "f4c00d9ccd44d82227ba"
+)
+
+
+def test_cache_format_matches_the_golden_records(store):
+    assert store._index("connection", CONNECTION).hex() == GOLDEN_CONNECTION_INDEX
+    assert store._decrypt("bot_messages", b"golden", bytes.fromhex(GOLDEN_RECORD)) == {
+        "text": "golden-record",
+        "message_id": 1,
+    }
+
+
+def test_new_cache_directories_are_private(tmp_path):
+    path = tmp_path / "fresh" / "nested" / "cache.sqlite3"
+    instance = BotUpdateStore(path, KEY, OWNER)
+    instance.initialize()
+    instance.close()
+
+    assert path.parent.stat().st_mode & 0o777 == 0o700
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_url_safe_keys_are_accepted_and_foreign_characters_rejected(tmp_path):
+    url_safe = base64.urlsafe_b64encode(b"\xfb\xff" * 16).decode()
+    assert "-" in url_safe and "_" in url_safe
+    BotUpdateStore(tmp_path / "cache", url_safe, OWNER)
+    with pytest.raises(ValueError):
+        BotUpdateStore(tmp_path / "cache", "!" + KEY, OWNER)
+
+
+@pytest.mark.parametrize(("owner", "retention"), [(0, 30), (-1, 30), (OWNER, 0), (OWNER, 366)])
+def test_invalid_owner_or_retention_rejected(tmp_path, owner, retention):
+    with pytest.raises(ValueError, match="owner or retention"):
+        BotUpdateStore(tmp_path / "cache", KEY, owner, retention)
+
+
+def test_default_retention_is_thirty_days_and_the_bounds_are_inclusive(tmp_path):
+    now = [1_000_000.0]
+    BotUpdateStore(tmp_path / "longest", KEY, OWNER, 365)
+    instance = BotUpdateStore(tmp_path / "cache", KEY, OWNER, clock=lambda: now[0])
+    instance.initialize()
+    instance.ingest_updates([connection(), message()])
+    now[0] += 30 * 86400 - 1
+    assert instance.get_message(CONNECTION, CHAT, 77889900) is not None
+    now[0] += 1
+    assert instance.get_message(CONNECTION, CHAT, 77889900) is None
+    instance.close()
+
+
+def test_a_failure_late_in_a_batch_rolls_back_its_earlier_updates(store, monkeypatch):
+    store.ingest_updates([connection()])
+    offset = store.next_update_offset()
+    original = store._ingest_update
+
+    def fail_second(update, update_id):
+        if update_id == 3:
+            raise BotStoreError("Bot cache authentication failed")
+        original(update, update_id)
+
+    monkeypatch.setattr(store, "_ingest_update", fail_second)
+    with pytest.raises(BotStoreError):
+        store.ingest_updates([message(2), message(3)])
+
+    assert store.next_update_offset() == offset
+    assert store.get_message(CONNECTION, CHAT, 77889900) is None
+
+
+def test_startup_clears_after_exactly_one_day_without_a_successful_poll(tmp_path):
+    now = [1_000_000.0]
+    instance = BotUpdateStore(tmp_path / "cache", KEY, OWNER, clock=lambda: now[0])
+    instance.initialize()
+    instance.ingest_updates([connection(), message()])
+    instance.record_poll_success()
+    now[0] += 86400 - 1
+    instance.prepare_startup()
+    assert instance.get_message(CONNECTION, CHAT, 77889900) is not None
+    now[0] += 1
+    instance.prepare_startup()
+    assert instance.get_message(CONNECTION, CHAT, 77889900) is None
+    instance.close()
+
+
+def test_prepare_poll_never_resets_a_store_without_a_cursor(store):
+    assert store.prepare_poll() is False
+    assert store.prepare_poll(poll_timeout=30) is False
+
+
+def test_deleting_one_message_keeps_the_others(store):
+    other = message(3)
+    other["business_message"]["message_id"] = 42
+    store.ingest_updates([connection(), message(2), other, deletion(4)])
+
+    assert store.get_message(CONNECTION, CHAT, 77889900) is None
+    assert store.get_message(CONNECTION, CHAT, 42) is not None
+
+
+def test_cursor_resets_only_once_the_epoch_is_a_full_week_old(tmp_path):
+    now = [1_000_000.0]
+    instance = BotUpdateStore(tmp_path / "cache", KEY, OWNER, clock=lambda: now[0])
+    instance.initialize()
+    instance.ingest_updates([connection()])
+    now[0] += 7 * 86400 - 1
+    assert instance.prepare_poll(0) is False
+    now[0] += 1
+    assert instance.prepare_poll(0) is True
+    instance.close()

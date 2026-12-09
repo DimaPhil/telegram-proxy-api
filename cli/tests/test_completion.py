@@ -89,7 +89,7 @@ def test_shell_script_syntax(shell: str, tmp_path: Path) -> None:
         pytest.skip(f"{shell} is not installed")
     path = tmp_path / f"tg.{shell}"
     path.write_text(script(shell))
-    result = subprocess.run([executable, "-n", str(path)], capture_output=True, text=True)
+    result = subprocess.run([executable, "-n", str(path)], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
 
 
@@ -105,7 +105,7 @@ def test_shell_adapter_executes_real_candidate_command(shell: str, tmp_path: Pat
     else:
         command = f'_describe() {{ print -rl -- "${{suggestions[@]}}"; }}; words=(tg messages ""); CURRENT=3; source {shlex.quote(str(path))}'
     environment = dict(os.environ, PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", ""))
-    result = subprocess.run([executable, "-c", command], env=environment, capture_output=True, text=True)
+    result = subprocess.run([executable, "-c", command], env=environment, capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
     assert "context" in result.stdout.splitlines()
     assert "search" in result.stdout.splitlines()

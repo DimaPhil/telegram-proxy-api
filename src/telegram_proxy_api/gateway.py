@@ -8,13 +8,14 @@ import re
 import tempfile
 import time
 import zipfile
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import IO, Any, AsyncGenerator, AsyncIterator, Callable, Generic, Literal, TypeVar
+from typing import IO, Any, Literal
 
-from telethon import TelegramClient, events, utils
 from telethon import errors as tg_errors
+from telethon import events, utils
 from telethon.errors import (
     AuthKeyDuplicatedError,
     ChannelInvalidError,
@@ -81,6 +82,7 @@ from .models import (
     TelethonHealth,
 )
 from .pacing import ExpiringKeys, RequestPacer, SlidingWindowBudget
+from .rpc_policy import ReadOnlyTelegramClient, join_scope
 from .serializers import (
     MediaDescriptor,
     build_media_descriptors,
@@ -293,7 +295,7 @@ class TelethonGateway:
         self,
         settings: Settings,
         *,
-        client_factory: Callable[..., Any] = TelegramClient,
+        client_factory: Callable[..., Any] = ReadOnlyTelegramClient,
     ) -> None:
         self.settings = settings
         self._client_factory = client_factory
@@ -424,10 +426,6 @@ class TelethonGateway:
         if callable(is_connected):
             return bool(is_connected())
         return False
-
-    @property
-    def started(self) -> bool:
-        return self._started
 
     def healthy(self) -> bool:
         return self._started and self.is_connected() and not self.auth_failed
@@ -781,6 +779,10 @@ class TelethonGateway:
             raise BadRequestError("chat_id references a user; only public channels and supergroups can be joined.")
         if not isinstance(peer, types.InputPeerChannel):
             raise BadRequestError("Basic groups cannot be joined by id; only public channels and supergroups.")
+        with join_scope():
+            return await self._join_channel(chat_ref, peer)
+
+    async def _join_channel(self, chat_ref: str, peer: types.InputPeerChannel) -> ChatJoinResult:
         chat_id = str(utils.get_peer_id(peer))
         input_channel = types.InputChannel(peer.channel_id, peer.access_hash)
         # Check membership under the lock so a concurrent retry sees the first join and never re-mutes.
@@ -1007,7 +1009,7 @@ class TelethonGateway:
             for descriptor, name in zip(descriptors, names, strict=True)
         ]
         # Media is already compressed: store entries and spool to disk instead of holding the ZIP in memory.
-        spool = tempfile.SpooledTemporaryFile(max_size=_DOWNLOAD_SPOOL_BYTES)  # noqa: SIM115 - closed by the stream
+        spool = tempfile.SpooledTemporaryFile(max_size=_DOWNLOAD_SPOOL_BYTES)  # closed by the bundle stream
         try:
             written = 0
             with zipfile.ZipFile(spool, mode="w", compression=zipfile.ZIP_STORED) as archive:
@@ -1287,7 +1289,7 @@ class TelethonGateway:
                     type="https://telegram-proxy/errors/flood-wait",
                 ) from exc
             logger.warning("telegram_flood_wait error=%s seconds=%s", type(exc).__name__, seconds)
-            raise TelegramFloodWaitError(max(1, int(math.ceil(seconds)))) from exc
+            raise TelegramFloodWaitError(max(1, math.ceil(seconds))) from exc
         except AuthKeyDuplicatedError as exc:
             raise self._session_rejected(
                 type(exc).__name__,
@@ -1320,11 +1322,8 @@ class TelethonGateway:
             raise TelegramConnectionError() from exc
 
 
-T = TypeVar("T")
-
-
 @dataclass(slots=True)
-class GatewayResult(Generic[T]):
+class GatewayResult[T]:
     data: T
     meta: ResponseMeta
 
@@ -1674,7 +1673,7 @@ class TelegramGateway:
         return self._bot_initialized and self._cache_ready and self._verified_connection_id is not None
 
     @staticmethod
-    def _result(
+    def _result[T](
         data: T,
         *,
         provider: Literal["bot_api", "telethon"] = "telethon",
