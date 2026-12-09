@@ -4,6 +4,11 @@
 symlink: plugin loading rejects paths outside the root), renders the real CLI's help and operation catalog for the stub
 (the eval sandbox cannot run this virtualenv), puts the stub `tg` with canned data first on PATH, and runs every case
 with and without the skill. Runs are paid Claude sessions; nothing reaches Telegram or the deployed API.
+
+Inside an eval run, HOME and the temp directory are read-only, every Bash result is reported as "Exit code 1", and
+this virtualenv cannot be executed, so the stub is stateless and reads only the help rendered here. Bash runs need
+the Claude Code sandbox; on Ubuntu that means bubblewrap, socat and an AppArmor profile for bwrap. Pass
+`--keep-temp` to inspect a run's trace.jsonl; traces are deleted otherwise.
 Extra arguments pass through, e.g. `scripts/skill_evals.py --case 'read-only-*' --runs 1`.
 """
 
@@ -54,7 +59,7 @@ def main() -> int:
     shutil.rmtree(target, ignore_errors=True)
     shutil.copytree(SKILL, target)
     (PLUGIN / "stubs" / ".help.json").write_text(json.dumps(render_help(real_tg)), encoding="utf-8")
-    # A nested session must not inherit this session's Claude or T3 state (see the eval isolation note in AGENTS.md).
+    # A nested session must not inherit this session's Claude Code or T3 Code state.
     environment = {name: value for name, value in os.environ.items() if not name.startswith(("CLAUDE", "T3"))}
     environment["PATH"] = f"{PLUGIN / 'stubs'}{os.pathsep}{environment.get('PATH', '')}"
     # --trust-plugin: the suite and stub are this repository's own code.

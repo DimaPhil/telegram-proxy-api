@@ -91,8 +91,8 @@ extend-immutable-calls = [
 "tests/**" = ["DTZ"]
 
 [tool.vulture]
-# Dead-code gate. Pydantic models and FastAPI routes are used by reflection, so their names are listed here, not
-# whitelisted wholesale; a new entry needs the same justification.
+# Dead-code gate. models.py is excluded whole because every response field is read by serialization; other names
+# used only by reflection are listed one by one below, each with its reason.
 paths = ["src", "cli/src", "scripts"]
 exclude = ["src/telegram_proxy_api/models.py"]
 ignore_decorators = ["@app.get", "@app.post", "@app.exception_handler", "@model_validator"]
@@ -116,7 +116,7 @@ ignore_missing_imports = true
 
 [tool.mutmut]
 # `make mutation`: mutation testing of the safety-critical modules (read-only guard, budgets, update fan-out, Bot
-# cache). Slow, so it runs on demand and in a manual CI job, not in `make check`.
+# cache). Slow, so it runs on demand and in a path-filtered CI workflow, not in `make check`.
 source_paths = ["src/"]
 do_not_mutate = [
     "src/telegram_proxy_api/__init__.py",

@@ -9,10 +9,12 @@ import pytest
 
 
 def test_outbound_connections_and_dns_are_refused() -> None:
+    # TEST-NET-1 and the reserved .invalid domain: if the guard ever stops loading, this fails fast offline.
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client, pytest.raises(RuntimeError, match="network"):
-        client.connect(("149.154.167.50", 443))  # a Telegram data centre
+        client.settimeout(1)
+        client.connect(("192.0.2.1", 443))
     with pytest.raises(RuntimeError, match="network"):
-        socket.getaddrinfo("api.telegram.org", 443)
+        socket.getaddrinfo("telegram.invalid", 443)
 
 
 def test_loopback_stays_available() -> None:

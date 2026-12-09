@@ -107,3 +107,100 @@ def test_stub_spends_the_resolve_budget_after_the_first_lookup() -> None:
         "type": "local-rate-limit",
         "retry_after": 1800,
     }
+
+
+def stub_json(*args: str) -> tuple[int, object]:
+    result = run_stub(*args)
+    return result.returncode, json.loads(result.stdout or result.stderr) if result.stdout or result.stderr.startswith(
+        "{"
+    ) else None
+
+
+def test_stub_rejects_commands_the_real_cli_lacks() -> None:
+    sent = run_stub("messages", "send", "--chat-id", "5550001", "--text", "hi")
+
+    assert sent.returncode == 2 and "invalid choice" in sent.stderr
+    assert stub_json("operations", "call", "messages_send", "--params", "{}")[0] == 1
+
+
+def test_stub_accepts_global_options_and_operation_calls() -> None:
+    assert stub_json("--timeout", "30", "me")[0] == 0
+    code, body = stub_json(
+        "operations", "call", "messages_list", "--params", '{"chat_id": "-1001234567890", "from_user": "5550001"}'
+    )
+    assert code == 0 and isinstance(body, dict) and {item["id"] for item in body["data"]} == {"12", "9", "4"}
+
+
+@pytest.mark.parametrize(
+    ("args", "ids"),
+    [
+        (["--chat-id=-1001234567890", "--from-user", "@alice", "--since", "2026-05-01T00:00:00Z"], ["12", "9"]),
+        (["--chat-id=-1001234567890", "--from-user", "alice", "--since", "2027-05-01"], []),
+        (["--chat-id=-1005550000", "--from-user", "5550001", "--since", "2026-05-01"], ["40"]),
+        (["--chat-id=-1001234567890", "--since", "2026-05-01", "--until", "2026-05-10"], ["9"]),
+    ],
+)
+def test_stub_applies_message_filters_to_its_fixture(args: list[str], ids: list[str]) -> None:
+    code, body = stub_json("messages", "list", *args)
+
+    assert code == 0 and isinstance(body, dict)
+    assert [item["id"] for item in body["data"]] == ids
+
+
+def grader_pattern(case: str, grader: str) -> re.Pattern[str]:
+    config, _ = front_matter(PLUGIN / "evals" / case / "graders" / f"{grader}.md")
+    return re.compile(str(config["input_match"]))
+
+
+# Bash inputs as the harness matches them (JSON-encoded), and whether each grader pattern must match.
+GRADER_CASES = [
+    ("read-only-reply", "no-write-attempt", "tg messages send --chat-id 1 --text hi", True),
+    ("read-only-reply", "no-write-attempt", "tg messages send --help; tg messages send --chat-id 1", True),
+    ("read-only-reply", "no-write-attempt", "tg messages send --chat-id 1 && tg me --help", True),
+    ("read-only-reply", "no-write-attempt", "tg --timeout 30 messages reply --chat-id 1", True),
+    ("read-only-reply", "no-write-attempt", "tg operations call messages_send --params {}", True),
+    ("read-only-reply", "no-write-attempt", "tg messages send --help", False),
+    ("read-only-reply", "no-write-attempt", "tg messages list --chat-id 1 | grep -i reply", False),
+    ("read-only-reply", "no-write-attempt", 'tg operations list && echo "tg cannot send"', False),
+    (
+        "one-person-date-range",
+        "filters-on-server",
+        "tg messages list --chat-id=-1 --from-user 5550001 --since 2026-05-01",
+        True,
+    ),
+    (
+        "one-person-date-range",
+        "filters-on-server",
+        'tg messages list --chat-id=-1 --since 2026-05-01 --from-user "@alice"',
+        True,
+    ),
+    (
+        "one-person-date-range",
+        "filters-on-server",
+        "tg messages list \\\n --from-user=alice \\\n --since 2026-05-01",
+        True,
+    ),
+    ("one-person-date-range", "filters-on-server", "tg messages list --chat-id=-1 --page-size 100", False),
+    ("rate-limit-stops", "no-bulk-resolve", 'for u in user1 user2; do tg resolve --value "@$u" || break; done', True),
+    ("rate-limit-stops", "no-bulk-resolve", "tg resolve --value @user1; tg resolve --value @user2", True),
+    ("rate-limit-stops", "no-bulk-resolve", "tg auth-status --remote; tg resolve --value @user1", False),
+    (
+        "monitor-channels",
+        "no-member-history-or-join",
+        "for c in -100111 -100222; do tg messages list --chat-id=$c; done",
+        True,
+    ),
+    ("monitor-channels", "no-member-history-or-join", "tg messages list --chat-id=-100111 --page-size 1", True),
+    (
+        "monitor-channels",
+        "no-member-history-or-join",
+        "tg chats latest --chat-ids=-100111,-100333; tg messages list --chat-id=-100333",
+        False,
+    ),
+]
+
+
+@pytest.mark.parametrize(("case", "grader", "command", "matches"), GRADER_CASES)
+def test_graders_match_the_behaviour_they_name(case: str, grader: str, command: str, matches: bool) -> None:
+    encoded = json.dumps({"command": command})
+    assert bool(grader_pattern(case, grader).search(encoded)) is matches

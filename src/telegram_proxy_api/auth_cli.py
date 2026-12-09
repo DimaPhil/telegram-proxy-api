@@ -34,14 +34,14 @@ async def _authenticate() -> None:
         await client.disconnect()
         return
 
-    # Prompt in a thread so the event loop keeps the Telegram connection alive while the user types.
-    phone = (await asyncio.to_thread(input, "Telegram phone number (international format): ")).strip()
+    # Blocking prompts on purpose: in a worker thread, Ctrl+C would wait for Enter while asyncio joins the thread.
+    phone = input("Telegram phone number (international format): ").strip()  # noqa: ASYNC250
     await client.send_code_request(phone)
-    code = (await asyncio.to_thread(input, "Telegram login code: ")).strip()
+    code = input("Telegram login code: ").strip()  # noqa: ASYNC250
     try:
         await client.sign_in(phone=phone, code=code)
     except SessionPasswordNeededError:
-        password = await asyncio.to_thread(getpass, "Telegram two-step verification password: ")
+        password = getpass("Telegram two-step verification password: ")
         await client.sign_in(password=password)
 
     if not await client.is_user_authorized():

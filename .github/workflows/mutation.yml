@@ -1,6 +1,7 @@
 name: Mutation
 
-# Mutation testing takes minutes, so it gates only changes to the modules it covers (see [tool.mutmut]).
+# Mutation testing takes minutes, so it gates only changes to the modules it covers, the tests that kill their mutants,
+# and its own configuration (see [tool.mutmut]).
 on:
   pull_request:
     paths:
@@ -8,8 +9,11 @@ on:
       - "src/telegram_proxy_api/pacing.py"
       - "src/telegram_proxy_api/updates.py"
       - "src/telegram_proxy_api/bot_store.py"
+      - "tests/**"
       - "scripts/mutation.py"
       - "pyproject.toml"
+      - "requirements.lock"
+      - ".github/workflows/mutation.yml"
   workflow_dispatch:
 
 permissions:

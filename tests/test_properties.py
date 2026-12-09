@@ -483,7 +483,10 @@ def test_every_chat_id_path_returns_the_same_marked_id(
     top=st.one_of(st.none(), st.integers(1, 10**9)),
 )
 def test_chat_latest_cannot_contradict_itself(member: bool, status: str, top: int | None) -> None:
-    consistent = member == (status == "member") == (top is not None)
+    # A member chat has a newest message id; every other status has neither membership nor an id.
+    consistent = (member, status, top is not None) in {(True, "member", True)} or (
+        not member and status != "member" and top is None
+    )
     try:
         ChatLatest(chat_id="-1001", member=member, status=status, top_message_id=top)
     except ValidationError:

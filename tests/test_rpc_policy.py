@@ -1,4 +1,4 @@
-"""Runtime read-only guard: every Telethon request is classified at TelegramClient._call before it is sent."""
+"""Runtime read-only guard: Telethon requests are checked against an exact allowlist at TelegramClient._call."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from telegram_proxy_api.rpc_policy import ReadOnlyTelegramClient, ReadOnlyViolat
 
 PEER = types.InputPeerChannel(1, 2)
 CHANNEL = types.InputChannel(1, 2)
+USER = types.InputUser(3, 4)
 # Requests the gateway and Telethon's read helpers send: history, search, dialogs, entities, downloads, updates.
 READS = [
     functions.messages.GetHistoryRequest(PEER, 0, None, 0, 10, 0, 0, 0),
@@ -39,12 +40,19 @@ READS = [
     functions.help.GetConfigRequest(),
     functions.InvokeWithoutUpdatesRequest(functions.help.GetConfigRequest()),
 ]
+# Get*-named requests that change state: the reason reads are allowed by exact name, not by prefix.
+STATE_CHANGING_GETS = [
+    functions.messages.GetMessagesViewsRequest(PEER, [1], True),  # increments view counters
+    functions.messages.GetBotCallbackAnswerRequest(PEER, 1),  # presses an inline button
+    functions.ephemeral.GetCallbackAnswerRequest(PEER, 1),  # presses a button
+    functions.messages.GetInlineBotResultsRequest(USER, PEER, "q", ""),  # sends a query to a third-party bot
+    functions.phone.GetGroupCallStreamRtmpUrlRequest(PEER, True),  # revokes a stream key
+    functions.contacts.GetLocatedRequest(types.InputGeoPointEmpty(), self_expires=60),  # publishes the location
+]
 WRITES = [
     functions.messages.SendMessageRequest(PEER, "hi"),
     functions.messages.DeleteMessagesRequest([1]),
     functions.messages.ReadHistoryRequest(PEER, 0),
-    functions.messages.GetMessagesViewsRequest(PEER, [1], True),
-    functions.messages.GetBotCallbackAnswerRequest(PEER, 1),
     functions.channels.LeaveChannelRequest(CHANNEL),
     functions.account.UpdateStatusRequest(offline=False),
     functions.InvokeWithLayerRequest(1, functions.messages.SendMessageRequest(PEER, "hi")),
@@ -68,39 +76,61 @@ def test_reads_pass(request_: TLRequest) -> None:
     check_request(request_)
 
 
-@pytest.mark.parametrize("request_", [*WRITES, *JOIN_STEPS], ids=name)
+@pytest.mark.parametrize("request_", [*WRITES, *STATE_CHANGING_GETS, *JOIN_STEPS], ids=name)
 def test_writes_and_unscoped_join_steps_are_refused(request_: TLRequest, caplog: pytest.LogCaptureFixture) -> None:
     with pytest.raises(ReadOnlyViolationError, match="read-only except chats_join"):
         check_request(request_)
-    assert "telethon_request_refused" in caplog.text
+    # The maintainer guide tells you to read this field to find a wrongly refused read; wrappers log the inner request.
+    inner = request_.query if name(request_).startswith("Invoke") else request_
+    assert f"telethon_request_refused request={name(inner)} " in caplog.text
+
+
+def test_non_requests_are_left_to_telethon() -> None:
+    check_request("not a request")  # Telethon raises its own TypeError for these
 
 
 @pytest.mark.parametrize("request_", JOIN_STEPS, ids=name)
-def test_join_steps_pass_only_inside_the_join_scope(request_: TLRequest) -> None:
+async def test_join_steps_pass_only_inside_the_join_scope(request_: TLRequest) -> None:
     with join_scope():
         check_request(request_)
     with pytest.raises(ReadOnlyViolationError):
         check_request(request_)
 
 
-def test_join_scope_does_not_leak_into_other_tasks() -> None:
-    async def scenario() -> None:
-        started = asyncio.Event()
-        release = asyncio.Event()
+def test_join_scope_needs_a_running_task() -> None:
+    with pytest.raises(RuntimeError, match="running task"), join_scope():
+        pass
 
-        async def joiner() -> None:
-            with join_scope():
-                started.set()
-                await release.wait()
 
-        task = asyncio.create_task(joiner())
-        await started.wait()
-        with pytest.raises(ReadOnlyViolationError):
-            check_request(JOIN_STEPS[0])  # another task, such as Telethon's update loop, stays read-only
-        release.set()
-        await task
+async def test_join_scope_does_not_leak_into_other_tasks() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
 
-    asyncio.run(scenario())
+    async def joiner() -> None:
+        with join_scope():
+            started.set()
+            await release.wait()
+
+    task = asyncio.create_task(joiner())
+    await started.wait()
+    with pytest.raises(ReadOnlyViolationError):
+        check_request(JOIN_STEPS[0])  # another task, such as Telethon's update loop, stays read-only
+    release.set()
+    await task
+
+
+async def test_join_scope_does_not_pass_to_tasks_spawned_inside_it() -> None:
+    release = asyncio.Event()
+
+    async def spawned() -> None:
+        await release.wait()  # runs on after the scope that created it has closed
+        check_request(JOIN_STEPS[0])
+
+    with join_scope():
+        child = asyncio.create_task(spawned())  # inherits a copy of the context, including the scope variable
+    release.set()
+    with pytest.raises(ReadOnlyViolationError):
+        await child
 
 
 def test_names_are_qualified_by_tl_namespace() -> None:
@@ -124,8 +154,8 @@ def every_request_name() -> set[str]:
 
 def test_policy_names_exist_in_the_installed_telethon_schema() -> None:
     # A Telethon upgrade that renames a request must fail here, not silently refuse a read or allow a write.
-    named = rpc_policy.JOIN_REQUESTS | rpc_policy.WRITE_REQUESTS_NAMED_GET | rpc_policy.READ_REQUESTS_NOT_NAMED_GET
-    assert named - every_request_name() == set()
+    assert (rpc_policy.JOIN_REQUESTS | rpc_policy.READ_REQUESTS) - every_request_name() == set()
+    assert {name(request) for request in READS if not name(request).startswith("Invoke")} <= rpc_policy.READ_REQUESTS
 
 
 class Sender:
