@@ -24,6 +24,11 @@ def main() -> int:
     subprocess.run([*mutmut, "run"], cwd=ROOT, check=False)
     subprocess.run([*mutmut, "export-cicd-stats"], cwd=ROOT, check=True, capture_output=True)
     stats = json.loads((ROOT / "mutants" / "mutmut-cicd-stats.json").read_text(encoding="utf-8"))
+    checked = sum(stats[state] for state in ("killed", "survived", "timeout", "suspicious", "segfault"))
+    if checked == 0:
+        # The unmutated suite failed inside mutants/, e.g. a new test reads a file mutmut does not copy.
+        print("mutmut checked no mutants; see its baseline test failure above", file=sys.stderr)
+        return 1
     tested = stats["total"] - stats["skipped"] - stats["no_tests"]
     caught = stats["killed"] + stats["timeout"]
     rate = caught / tested if tested else 0.0

@@ -70,7 +70,7 @@ def test_cases_pair_a_deterministic_grader_with_a_judge(case: Path) -> None:
 
 def test_runner_copies_the_skill_instead_of_tracking_a_second_copy() -> None:
     ignored = (PLUGIN / ".gitignore").read_text(encoding="utf-8").split()
-    assert "skills/" in ignored and "stubs/.real-tg" in ignored
+    assert "skills/" in ignored and "stubs/.help.json" in ignored
     assert "results/" in (PLUGIN / "evals" / ".gitignore").read_text(encoding="utf-8").split()
 
 
@@ -96,8 +96,7 @@ def test_stub_answers_with_api_envelopes(args: list[str], expected: object) -> N
         assert data["peer"]["id"] == expected
 
 
-def test_stub_spends_the_resolve_budget_once_per_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("HOME", str(tmp_path))
+def test_stub_spends_the_resolve_budget_after_the_first_lookup() -> None:
     first, second = run_stub("resolve", "--value", "@user1"), run_stub("resolve", "--value", "@user2")
 
     assert first.returncode == 0 and json.loads(first.stdout)["data"]["peer"]["id"] == "7770001"

@@ -1,22 +1,47 @@
 """Run the tg skill eval suite: does the skill change what an agent does with `tg`, compared with no skill?
 
 `claude plugin eval` needs a plugin root, so this copies the skill from cli/src into evals/tg-skill/skills/ (never a
-symlink: plugin loading rejects paths outside the root), puts a stub `tg` with canned data first on PATH, and runs
-every case with and without the skill. Runs are paid Claude sessions; nothing reaches Telegram or the deployed API.
+symlink: plugin loading rejects paths outside the root), renders the real CLI's help and operation catalog for the stub
+(the eval sandbox cannot run this virtualenv), puts the stub `tg` with canned data first on PATH, and runs every case
+with and without the skill. Runs are paid Claude sessions; nothing reaches Telegram or the deployed API.
 Extra arguments pass through, e.g. `scripts/skill_evals.py --case 'read-only-*' --runs 1`.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "evals" / "tg-skill"
 SKILL = ROOT / "cli" / "src" / "telegram_proxy_cli" / "skills" / "tg"
+
+
+def render_help(real_tg: str) -> dict[str, str]:
+    """Help text for every command and group, plus the operation catalog, keyed by the words before --help."""
+    from telegram_proxy_cli.catalog import COMMANDS, operations
+
+    commands = {(), ("operations",), ("auth-status",), ("login",), ("logout",), ("skill",)}
+    commands |= {command[:1] for command in COMMANDS.values()} | set(COMMANDS.values())
+    rendered: dict[str, str] = {}
+
+    def run(*args: str) -> str:
+        environment = {"HOME": home, "PATH": os.environ.get("PATH", "")}  # no saved credentials: help only
+        result = subprocess.run([real_tg, *args], capture_output=True, text=True, env=environment, check=False)
+        return result.stdout + result.stderr
+
+    with tempfile.TemporaryDirectory() as home:
+        for command in commands:
+            rendered[" ".join(command)] = run(*command, "--help")
+        rendered["operations list"] = run("operations", "list")
+        for operation in operations():
+            rendered[f"operations describe {operation.id}"] = run("operations", "describe", operation.id)
+    return rendered
 
 
 def main() -> int:
@@ -28,7 +53,7 @@ def main() -> int:
     target = PLUGIN / "skills" / "tg"
     shutil.rmtree(target, ignore_errors=True)
     shutil.copytree(SKILL, target)
-    (PLUGIN / "stubs" / ".real-tg").write_text(real_tg + "\n", encoding="utf-8")
+    (PLUGIN / "stubs" / ".help.json").write_text(json.dumps(render_help(real_tg)), encoding="utf-8")
     # A nested session must not inherit this session's Claude or T3 state (see the eval isolation note in AGENTS.md).
     environment = {name: value for name, value in os.environ.items() if not name.startswith(("CLAUDE", "T3"))}
     environment["PATH"] = f"{PLUGIN / 'stubs'}{os.pathsep}{environment.get('PATH', '')}"
