@@ -23,9 +23,12 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "build>=1.2.2",
+    "hypothesis>=6.100",
+    "mutmut>=3.3",
     "mypy>=1.15",
     "ruff>=0.11",
     "types-PyYAML>=6.0",
+    "vulture>=2.14",
     "pre-commit>=4.2.0",
     "pytest>=8.3.5",
     "pytest-asyncio>=0.26.0",
@@ -69,7 +72,37 @@ target-version = "py312"
 line-length = 120
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F", "I"]
+# Bug-finding families only; style-only families stay off. DTZ keeps server datetimes timezone-aware.
+select = ["E4", "E7", "E9", "F", "I", "B", "UP", "ASYNC", "RUF", "PIE", "C4", "PERF", "DTZ", "PLW1510"]
+# Long-poll and SSE helpers take explicit timeouts by design.
+ignore = ["ASYNC109"]
+
+[tool.ruff.lint.flake8-bugbear]
+# MessageFilter is a frozen dataclass; chat_id_list builds each route's parser once, at definition time.
+extend-immutable-calls = [
+    "fastapi.Depends",
+    "fastapi.Query",
+    "telegram_proxy_api.app.chat_id_list",
+    "telegram_proxy_api.gateway.MessageFilter",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests build naive datetimes on purpose to check UTC normalisation.
+"tests/**" = ["DTZ"]
+
+[tool.vulture]
+# Dead-code gate. Pydantic models and FastAPI routes are used by reflection, so their names are listed here, not
+# whitelisted wholesale; a new entry needs the same justification.
+paths = ["src", "cli/src", "scripts"]
+exclude = ["src/telegram_proxy_api/models.py"]
+ignore_decorators = ["@app.get", "@app.post", "@app.exception_handler", "@model_validator"]
+ignore_names = [
+    "model_config",  # pydantic configuration
+    "file_unique_id",  # bot_serializers._File: required to reject malformed Bot API files
+    "msg",  # logging.LogRecord attribute rewritten by the token redactor
+    "subscriber_count",  # UpdateHub probe the stream tests assert on
+]
+min_confidence = 60
 
 [tool.mypy]
 python_version = "3.12"
@@ -80,8 +113,37 @@ strict = true
 module = ["telethon.*"]
 ignore_missing_imports = true
 
-[[tool.mypy.overrides]]
-module = ["telegram_proxy_api.serializers", "telegram_proxy_api.session", "telegram_proxy_api.auth_cli"]
-disallow_untyped_defs = false
-disallow_untyped_calls = false
-warn_return_any = false
+
+[tool.mutmut]
+# `make mutation`: mutation testing of the safety-critical modules (read-only guard, budgets, update fan-out, Bot
+# cache). Slow, so it runs on demand and in a manual CI job, not in `make check`.
+source_paths = ["src/"]
+do_not_mutate = [
+    "src/telegram_proxy_api/__init__.py",
+    "src/telegram_proxy_api/app.py",
+    "src/telegram_proxy_api/auth_cli.py",
+    "src/telegram_proxy_api/bot_client.py",
+    "src/telegram_proxy_api/bot_serializers.py",
+    "src/telegram_proxy_api/config.py",
+    "src/telegram_proxy_api/dependencies.py",
+    "src/telegram_proxy_api/errors.py",
+    "src/telegram_proxy_api/gateway.py",
+    "src/telegram_proxy_api/main.py",
+    "src/telegram_proxy_api/models.py",
+    "src/telegram_proxy_api/responses.py",
+    "src/telegram_proxy_api/serializers.py",
+    "src/telegram_proxy_api/session.py",
+]
+pytest_add_cli_args_test_selection = ["tests/"]
+# Repository-shape tests read files mutmut does not copy; they check the repo, not behaviour.
+pytest_add_cli_args = [
+    "-m",
+    "not e2e",
+    "--no-cov",
+    "-p",
+    "no:cacheprovider",
+    "--ignore=tests/test_repo_invariants.py",
+    "--ignore=tests/test_agent_config.py",
+    "--ignore=tests/test_release.py",
+    "--ignore=tests/test_cli_api.py",
+]

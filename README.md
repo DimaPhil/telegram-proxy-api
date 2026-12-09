@@ -174,10 +174,24 @@ Run tests:
 make test
 ```
 
-Run the complete API/CLI contract, lint, format, strict typing and test gates:
+Run the complete API/CLI contract, lint, format, strict typing, dead-code and test gates:
 
 ```bash
 make check
+```
+
+The unit suites are hermetic: outbound network is refused and local time is a non-UTC zone. Besides example tests they hold property-based and model-based tests (`tests/test_properties.py`, Hypothesis with a fixed seed) and differential tests against Telethon. At runtime, every Telethon request passes `rpc_policy.ReadOnlyTelegramClient`, which refuses anything but reads and the scoped join steps before it reaches Telegram.
+
+Mutation testing checks that the tests catch injected bugs in the safety-critical modules (the read-only guard, budgets, update fan-out, Bot cache). It takes about six minutes, fails below the kill-rate floor in `scripts/mutation.py`, and runs in CI when those modules change:
+
+```bash
+make mutation
+```
+
+The `tg` skill has an eval suite under `evals/tg-skill` that runs each case with and without the skill through `claude plugin eval`, against a stub `tg` with canned data. Runs are paid Claude sessions and need the Claude Code Bash sandbox (on Ubuntu: `bubblewrap`, `socat` and an AppArmor profile for `bwrap`). Run it after changing `SKILL.md`:
+
+```bash
+make skill-evals
 ```
 
 After changing an endpoint or schema, regenerate the bundled contract with `.venv/bin/python scripts/export_openapi.py`. Commit its diff together with command coverage, tests and skill/documentation changes. CI rejects stale schemas and uncovered API operations. Python 3.12 and 3.14 are tested.

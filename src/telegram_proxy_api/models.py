@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Generic, Literal, TypeVar
+from typing import Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field
-
-T = TypeVar("T")
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class ProblemDetail(BaseModel):
@@ -30,7 +28,7 @@ class ResponseMeta(BaseModel):
     fallback_used: bool | None = None
 
 
-class ApiResponse(BaseModel, Generic[T]):
+class ApiResponse[T](BaseModel):
     data: T
     meta: ResponseMeta = Field(default_factory=ResponseMeta)
 
@@ -175,6 +173,13 @@ class ChatLatest(BaseModel):
         )
     )
     top_message_id: int | None = None
+
+    @model_validator(mode="after")
+    def member_fields_agree(self) -> Self:
+        # Contract: the three membership fields describe one fact, so no response can contradict itself.
+        if not self.member == (self.status == "member") == (self.top_message_id is not None):
+            raise ValueError("member, status and top_message_id must agree")
+        return self
 
 
 class UpdateMessageEvent(BaseModel):

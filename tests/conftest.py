@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import ipaddress
 import os
+import socket
+import time
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -8,6 +11,54 @@ import pytest
 from telethon.tl import types
 
 from telegram_proxy_api.config import Settings, get_settings
+
+# Hermetic runs: a fixed non-UTC zone with a 45-minute offset makes local-time bugs fail on every machine, including
+# UTC CI runners where naive "local" and UTC times coincide.
+os.environ["TZ"] = "Asia/Kathmandu"
+time.tzset()
+_connect = socket.socket.connect
+_connect_ex = socket.socket.connect_ex
+_getaddrinfo = socket.getaddrinfo
+
+
+def _local(host: object) -> bool:
+    if host in (None, "localhost", b"localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host.decode() if isinstance(host, bytes) else str(host)).is_loopback
+    except ValueError:
+        return False
+
+
+def _refuse(target: object) -> RuntimeError:
+    return RuntimeError(f"Unit tests must not reach the network ({target!r}); mark real-account tests e2e.")
+
+
+def _guarded_connect(sock: socket.socket, address: object) -> None:
+    if sock.family == socket.AF_UNIX or (isinstance(address, tuple) and _local(address[0])):
+        return _connect(sock, address)
+    raise _refuse(address)
+
+
+def _guarded_connect_ex(sock: socket.socket, address: object) -> int:
+    if sock.family == socket.AF_UNIX or (isinstance(address, tuple) and _local(address[0])):
+        return _connect_ex(sock, address)
+    raise _refuse(address)
+
+
+def _guarded_getaddrinfo(host: object, *args: object, **kwargs: object) -> object:
+    if _local(host):
+        return _getaddrinfo(host, *args, **kwargs)
+    raise _refuse(host)
+
+
+@pytest.fixture(autouse=True)
+def no_network(request, monkeypatch):
+    """Only e2e tests may reach Telegram; everything else runs against fakes, so any outbound socket is a bug."""
+    if request.node.get_closest_marker("e2e") is None:
+        monkeypatch.setattr(socket.socket, "connect", _guarded_connect)
+        monkeypatch.setattr(socket.socket, "connect_ex", _guarded_connect_ex)
+        monkeypatch.setattr(socket, "getaddrinfo", _guarded_getaddrinfo)
 
 
 def make_raw_dict(**values):

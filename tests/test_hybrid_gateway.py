@@ -114,7 +114,7 @@ async def hybrid(hybrid_settings, telethon):
 
 
 async def test_primary_cache_and_metadata_provenance(hybrid):
-    gateway, bot, telethon = hybrid
+    gateway, bot, _telethon = hybrid
     result = await gateway.get_message(chat_ref="200", message_id=10)
     assert result.data.text == "cached"
     assert result.meta.provider == "bot_api" and result.meta.fallback_used is False
@@ -159,7 +159,7 @@ async def test_cache_miss_is_telethon_fallback(hybrid):
 
 
 async def test_media_manifest_stream_and_large_file_fallback(hybrid):
-    gateway, bot, telethon = hybrid
+    gateway, bot, _telethon = hybrid
     manifest = await gateway.get_message_media(chat_ref="200", message_id=10, include_album=False)
     assert manifest.data[0].media_id == "10:0" and manifest.meta.provider == "bot_api"
     stream = await gateway.stream_message_media(chat_ref="200", message_id=10, media_id="10:0")
@@ -408,7 +408,7 @@ async def test_corrupted_cache_degrades_and_falls_back(hybrid, monkeypatch):
 
 
 async def test_private_bot_username_is_not_used_as_personal_peer(hybrid):
-    gateway, bot, telethon = hybrid
+    gateway, bot, _telethon = hybrid
     bot.get_chat.return_value = {"id": 200, "type": "private", "first_name": "Peer"}
     assert (await gateway.resolve("@peer")).meta.provider == "telethon"
     assert (await gateway.get_chat("@peer")).meta.provider == "telethon"
@@ -567,7 +567,7 @@ async def test_request_scoped_bot_errors_never_block_other_requests(hybrid):
 
 
 async def test_poll_gap_clears_cache_before_serving(hybrid, monkeypatch):
-    gateway, _, telethon = hybrid
+    gateway, _, _telethon = hybrid
     assert gateway.store is not None
     future = gateway.store._clock() + 25 * 3600
     monkeypatch.setattr(gateway.store, "_clock", lambda: future)

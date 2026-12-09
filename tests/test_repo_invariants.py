@@ -15,8 +15,10 @@ from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import Version
 
+from telegram_proxy_api import rpc_policy
 from telegram_proxy_api.app import create_app
 from telegram_proxy_api.config import Settings
+from telegram_proxy_api.gateway import TelethonGateway
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVER = ROOT / "src" / "telegram_proxy_api"
@@ -27,11 +29,9 @@ LOCK_COMMAND = (
 
 # The owner-authorized exception to read-only: join a public channel, then mute and archive it.
 JOIN_ROUTE = ("POST", "/chats/{chat_id}/join")
-JOIN_REQUESTS = {"JoinChannelRequest", "UpdateNotifySettingsRequest", "EditPeerFoldersRequest"}
-# Telethon requests are classified by name: Get* reads. A reviewed read without that prefix goes here with a reason.
-READ_REQUESTS_NOT_NAMED_GET: set[str] = set()
-# Get*-named requests that change state: pressing an inline button, incrementing view counters.
-WRITE_REQUESTS_NAMED_GET = {"GetBotCallbackAnswerRequest", "GetMessagesViewsRequest"}
+# Telethon requests are classified by rpc_policy, which also checks every request at runtime: Get* reads, reviewed
+# non-Get reads with a reason, and the join steps. The short names below are what server modules import.
+JOIN_REQUESTS = {name.rsplit(".", 1)[-1] for name in rpc_policy.JOIN_REQUESTS}
 # Telethon client and message/dialog helpers that change account state; none may appear in the server.
 WRITE_METHODS = {
     "archive",
@@ -130,6 +130,7 @@ def test_readme_lists_every_operation() -> None:
 
 def test_telethon_requests_are_reads_except_the_join() -> None:
     imported: dict[str, Path] = {}
+    qualified: dict[str, str] = {}
     aliases: dict[str, str] = {}
     for path in sorted(SERVER.rglob("*.py")):
         for node in ast.walk(parse(path)):
@@ -140,14 +141,14 @@ def test_telethon_requests_are_reads_except_the_join() -> None:
                 assert not (node.module in {"telethon", "telethon.tl"} and "functions" in names), path
                 if node.module.startswith("telethon.tl.functions"):
                     imported.update(dict.fromkeys(names, path))
+                    namespace = node.module.removeprefix("telethon.tl.functions").lstrip(".")
+                    qualified.update({name: f"{namespace}.{name}" if namespace else name for name in names})
                     aliases.update({alias.asname: alias.name for alias in node.names if alias.asname})
-    writes = {name for name in imported if not name.startswith("Get") and name not in READ_REQUESTS_NOT_NAMED_GET} | (
-        set(imported) & WRITE_REQUESTS_NAMED_GET
-    )
+    writes = {name for name in imported if not rpc_policy.is_read(qualified[name])}
 
     assert writes <= JOIN_REQUESTS, (
-        f"Unreviewed Telethon request(s) {sorted(writes - JOIN_REQUESTS)}. A read goes in READ_REQUESTS_NOT_NAMED_GET "
-        "with a reason; a write needs the owner's approval, so do not extend JOIN_REQUESTS."
+        f"Unreviewed Telethon request(s) {sorted(writes - JOIN_REQUESTS)}. A read goes in rpc_policy."
+        "READ_REQUESTS_NOT_NAMED_GET with a reason; a write needs the owner's approval, so do not extend JOIN_REQUESTS."
     )
     elsewhere = {name for name, path in imported.items() if name in JOIN_REQUESTS and path.name != "gateway.py"}
     assert elsewhere == set(), f"Join, mute and archive requests belong to TelethonGateway.join_chat: {elsewhere}"
@@ -158,9 +159,35 @@ def test_telethon_requests_are_reads_except_the_join() -> None:
         for node in ast.walk(gateway)
         if isinstance(node, ast.Name)
         and aliases.get(node.id, node.id) in JOIN_REQUESTS
-        and owner.get(node) not in {None, "join_chat"}
+        and owner.get(node) not in {None, "_join_channel"}
     }
-    assert used_outside_join == set(), "Join, mute and archive requests belong to TelethonGateway.join_chat only."
+    assert used_outside_join == set(), "Join, mute and archive requests belong to TelethonGateway._join_channel only."
+
+
+def test_join_steps_run_only_inside_the_runtime_join_scope() -> None:
+    gateway = parse(SERVER / "gateway.py")
+    owner = enclosing(gateway)
+    callers = {
+        (owner.get(node), name)
+        for node in ast.walk(gateway)
+        if isinstance(node, ast.Call)
+        and (name := getattr(node.func, "attr", None) or getattr(node.func, "id", None))
+        in {"_join_channel", "join_scope"}
+    }
+    scoped = [
+        call
+        for node in ast.walk(gateway)
+        if isinstance(node, ast.With)
+        and any(getattr(getattr(item.context_expr, "func", None), "id", None) == "join_scope" for item in node.items)
+        for call in ast.walk(node)
+        if isinstance(call, ast.Call) and getattr(call.func, "attr", None) == "_join_channel"
+    ]
+
+    assert callers == {("join_chat", "join_scope"), ("join_chat", "_join_channel")}, callers
+    assert len(scoped) == 1, "TelethonGateway.join_chat must call _join_channel inside `with join_scope():`."
+    assert TelethonGateway.__init__.__kwdefaults__["client_factory"] is rpc_policy.ReadOnlyTelegramClient, (
+        "The server's Telethon client must be ReadOnlyTelegramClient so every RPC is checked before it is sent."
+    )
 
 
 def server_trees() -> list[tuple[Path, ast.Module]]:
@@ -284,8 +311,27 @@ def test_both_suites_keep_the_80_percent_coverage_gate() -> None:
         match = re.search(r"--cov-fail-under=(\d+)", addopts)
         assert match and int(match.group(1)) >= 80, name
     check = (ROOT / "scripts" / "check.py").read_text(encoding="utf-8")
-    for step in ('"ruff", "check"', '"ruff", "format", "--check"', '"mypy"', "export_openapi.py", '"cli/tests"'):
+    for step in (
+        '"ruff", "check"',
+        '"ruff", "format", "--check"',
+        '"mypy"',
+        '"vulture"',
+        "export_openapi.py",
+        '"cli/tests"',
+    ):
         assert step in check, step
+
+
+def test_static_analysis_and_mutation_gates_are_not_relaxed() -> None:
+    tools = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]
+    overrides = tools["mypy"].get("overrides", [])
+
+    assert tools["mypy"]["strict"] is True
+    assert all(override["module"] == ["telethon.*"] for override in overrides), "Fix types instead of relaxing mypy."
+    assert {"B", "UP", "ASYNC", "RUF", "DTZ"} <= set(tools["ruff"]["lint"]["select"])
+    assert tools["vulture"]["min_confidence"] <= 60
+    floor = re.search(r"^MINIMUM_KILL_RATE = ([0-9.]+)$", (ROOT / "scripts" / "mutation.py").read_text(), re.M)
+    assert floor and float(floor.group(1)) >= 0.84, "Raise the mutation floor as tests improve; never lower it."
 
 
 def test_lock_satisfies_every_declared_dependency() -> None:
@@ -483,3 +529,92 @@ def test_telethon_rpcs_go_through_the_pacer() -> None:
         f"Telethon RPCs outside self._call/_history_call: {unpaced}. The pacer bounds concurrency and spacing on the "
         "owner's personal account and maps flood waits to 429 and revoked sessions to 503."
     )
+
+
+# Server architecture as data. Each module lists the sibling modules and third-party packages it may import, so a new
+# dependency edge is a deliberate edit here rather than an accident. Leaves (errors, models, pacing, bot_store) stay
+# framework-free; Telethon stays behind the gateway and serializers; HTTP frameworks stay in the HTTP layer.
+SERVER_IMPORTS: dict[str, tuple[set[str], set[str]]] = {
+    "__init__": (set(), set()),
+    "errors": (set(), set()),
+    "models": (set(), {"pydantic"}),
+    "pacing": (set(), set()),
+    "bot_store": (set(), {"cryptography"}),
+    "bot_client": ({"errors"}, {"httpx"}),
+    "config": ({"bot_client"}, {"pydantic", "pydantic_settings"}),
+    "session": ({"config"}, {"telethon"}),
+    "serializers": ({"models"}, {"telethon"}),
+    "updates": ({"models"}, {"telethon"}),
+    "rpc_policy": (set(), {"telethon"}),
+    "bot_serializers": ({"bot_client", "models", "serializers"}, {"pydantic"}),
+    "gateway": (
+        {
+            "bot_client",
+            "bot_serializers",
+            "bot_store",
+            "config",
+            "errors",
+            "models",
+            "pacing",
+            "rpc_policy",
+            "serializers",
+            "session",
+            "updates",
+        },
+        {"telethon"},
+    ),
+    "responses": ({"gateway", "models"}, {"starlette"}),
+    "dependencies": ({"config", "errors", "gateway"}, {"fastapi"}),
+    "app": ({"config", "dependencies", "errors", "gateway", "models", "responses", "updates"}, {"fastapi", "yaml"}),
+    "main": ({"app", "config"}, {"uvicorn"}),
+    "auth_cli": ({"config", "session"}, {"telethon"}),
+}
+
+
+def module_imports(path: Path) -> tuple[set[str], set[str]]:
+    internal: set[str] = set()
+    external: set[str] = set()
+    for node in ast.walk(parse(path)):
+        if isinstance(node, ast.ImportFrom) and node.level == 1:
+            internal |= {node.module.split(".")[0]} if node.module else {alias.name for alias in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            external.add(node.module.split(".")[0])
+        elif isinstance(node, ast.Import):
+            external |= {alias.name.split(".")[0] for alias in node.names}
+    assert not any(name == "telegram_proxy_api" for name in external), f"{path.name}: use relative imports"
+    return internal, external - set(sys.stdlib_module_names) - {"__future__"}
+
+
+def test_server_modules_import_only_their_declared_dependencies() -> None:
+    modules = {path.stem: path for path in SERVER.glob("*.py")}
+    assert set(modules) == set(SERVER_IMPORTS), "Declare each new or removed server module in SERVER_IMPORTS."
+    violations = []
+    for name, path in sorted(modules.items()):
+        internal, external = module_imports(path)
+        allowed_internal, allowed_external = SERVER_IMPORTS[name]
+        violations += [f"{name} -> .{module}" for module in sorted(internal - allowed_internal)]
+        violations += [f"{name} -> {package}" for package in sorted(external - allowed_external)]
+
+    assert violations == [], (
+        f"Undeclared dependency edges {violations}. Keep Telethon behind gateway/serializers and frameworks in the "
+        "HTTP layer; if the edge is intended, add it to SERVER_IMPORTS."
+    )
+
+
+def test_server_import_graph_is_acyclic() -> None:
+    graph = {name: internal for name, (internal, _) in SERVER_IMPORTS.items()}
+    visiting: set[str] = set()
+    done: set[str] = set()
+
+    def visit(name: str, trail: tuple[str, ...]) -> None:
+        assert name not in visiting, f"Import cycle: {' -> '.join((*trail, name))}"
+        if name in done:
+            return
+        visiting.add(name)
+        for dependency in sorted(graph[name]):
+            visit(dependency, (*trail, name))
+        visiting.discard(name)
+        done.add(name)
+
+    for name in sorted(graph):
+        visit(name, ())

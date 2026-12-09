@@ -13,6 +13,7 @@ def main() -> None:
         ["-m", "ruff", "check", "src", "tests", "scripts", "cli/src", "cli/tests"],
         ["-m", "ruff", "format", "--check", "src", "tests", "scripts", "cli/src", "cli/tests"],
         ["-m", "mypy"],
+        ["-m", "vulture"],
         ["scripts/export_openapi.py", "--check"],
         ["-m", "pytest", "-m", "not e2e"],
         ["-m", "pytest", "-c", "cli/pyproject.toml", "cli/tests"],

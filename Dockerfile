@@ -10,8 +10,8 @@ WORKDIR /app
 COPY pyproject.toml README.md requirements.lock ./
 COPY src ./src
 
-RUN pip install --upgrade pip \
-    && pip install -c requirements.lock .
+# The image's bundled pip keeps builds reproducible; upgrading it here would float with each release.
+RUN pip install -c requirements.lock .
 
 RUN useradd --create-home --shell /bin/bash appuser \
     && mkdir -p /data/telegram \

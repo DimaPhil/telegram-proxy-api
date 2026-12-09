@@ -1,0 +1,160 @@
+"""Runtime read-only guard: every Telethon request is classified at TelegramClient._call before it is sent."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib
+import inspect
+import pkgutil
+from typing import Any
+
+import pytest
+from telethon import TelegramClient, functions, types
+from telethon.sessions import MemorySession
+from telethon.tl.tlobject import TLRequest
+
+from telegram_proxy_api import rpc_policy
+from telegram_proxy_api.rpc_policy import ReadOnlyTelegramClient, ReadOnlyViolationError, check_request, join_scope
+
+PEER = types.InputPeerChannel(1, 2)
+CHANNEL = types.InputChannel(1, 2)
+# Requests the gateway and Telethon's read helpers send: history, search, dialogs, entities, downloads, updates.
+READS = [
+    functions.messages.GetHistoryRequest(PEER, 0, None, 0, 10, 0, 0, 0),
+    functions.messages.SearchRequest(PEER, "q", types.InputMessagesFilterEmpty(), None, None, 0, 0, 0, 10, 0, 0, 0),
+    functions.messages.SearchGlobalRequest("q", types.InputMessagesFilterEmpty(), None, None, 0, PEER, 0, 10),
+    functions.messages.GetDialogsRequest(None, 0, types.InputPeerEmpty(), 100, 0),
+    functions.messages.GetPeerDialogsRequest([types.InputDialogPeer(PEER)]),
+    functions.messages.CheckChatInviteRequest("hash"),
+    functions.contacts.ResolveUsernameRequest("name"),
+    functions.channels.GetChannelsRequest([CHANNEL]),
+    functions.upload.GetFileRequest(types.InputDocumentFileLocation(1, 2, b"", ""), 0, 1024),
+    functions.upload.ReuploadCdnFileRequest(b"token", b"request"),
+    functions.auth.ExportAuthorizationRequest(2),
+    functions.updates.GetDifferenceRequest(1, None, 1, 1),
+    # Telethon's update loop and cross-DC download setup send these on their own.
+    functions.updates.GetStateRequest(),
+    functions.updates.GetChannelDifferenceRequest(CHANNEL, types.ChannelMessagesFilterEmpty(), 1, 100),
+    functions.help.GetCdnConfigRequest(),
+    functions.help.GetConfigRequest(),
+    functions.InvokeWithoutUpdatesRequest(functions.help.GetConfigRequest()),
+]
+WRITES = [
+    functions.messages.SendMessageRequest(PEER, "hi"),
+    functions.messages.DeleteMessagesRequest([1]),
+    functions.messages.ReadHistoryRequest(PEER, 0),
+    functions.messages.GetMessagesViewsRequest(PEER, [1], True),
+    functions.messages.GetBotCallbackAnswerRequest(PEER, 1),
+    functions.channels.LeaveChannelRequest(CHANNEL),
+    functions.account.UpdateStatusRequest(offline=False),
+    functions.InvokeWithLayerRequest(1, functions.messages.SendMessageRequest(PEER, "hi")),
+    # Only Invoke* wrappers are unwrapped: InitConnection carries a read but is sent by Telethon's connect, not _call.
+    functions.InitConnectionRequest(1, "d", "s", "a", "en", "en", "en", functions.help.GetConfigRequest()),
+    functions.DestroySessionRequest(1),  # a root-level request without a namespace
+]
+JOIN_STEPS = [
+    functions.channels.JoinChannelRequest(CHANNEL),
+    functions.account.UpdateNotifySettingsRequest(types.InputNotifyPeer(PEER), types.InputPeerNotifySettings()),
+    functions.folders.EditPeerFoldersRequest([types.InputFolderPeer(PEER, 1)]),
+]
+
+
+def name(request: TLRequest) -> str:
+    return rpc_policy.request_name(request)
+
+
+@pytest.mark.parametrize("request_", READS, ids=name)
+def test_reads_pass(request_: TLRequest) -> None:
+    check_request(request_)
+
+
+@pytest.mark.parametrize("request_", [*WRITES, *JOIN_STEPS], ids=name)
+def test_writes_and_unscoped_join_steps_are_refused(request_: TLRequest, caplog: pytest.LogCaptureFixture) -> None:
+    with pytest.raises(ReadOnlyViolationError, match="read-only except chats_join"):
+        check_request(request_)
+    assert "telethon_request_refused" in caplog.text
+
+
+@pytest.mark.parametrize("request_", JOIN_STEPS, ids=name)
+def test_join_steps_pass_only_inside_the_join_scope(request_: TLRequest) -> None:
+    with join_scope():
+        check_request(request_)
+    with pytest.raises(ReadOnlyViolationError):
+        check_request(request_)
+
+
+def test_join_scope_does_not_leak_into_other_tasks() -> None:
+    async def scenario() -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def joiner() -> None:
+            with join_scope():
+                started.set()
+                await release.wait()
+
+        task = asyncio.create_task(joiner())
+        await started.wait()
+        with pytest.raises(ReadOnlyViolationError):
+            check_request(JOIN_STEPS[0])  # another task, such as Telethon's update loop, stays read-only
+        release.set()
+        await task
+
+    asyncio.run(scenario())
+
+
+def test_names_are_qualified_by_tl_namespace() -> None:
+    assert name(functions.messages.SearchRequest.__new__(functions.messages.SearchRequest)) == "messages.SearchRequest"
+    assert name(functions.contacts.SearchRequest.__new__(functions.contacts.SearchRequest)) == "contacts.SearchRequest"
+    assert name(functions.InvokeWithLayerRequest(1, functions.help.GetConfigRequest())) == "InvokeWithLayerRequest"
+
+
+def every_request_name() -> set[str]:
+    root = importlib.import_module("telethon.tl.functions")
+    found = {name_ for name_, cls in inspect.getmembers(root, inspect.isclass) if issubclass(cls, TLRequest)}
+    for module in pkgutil.iter_modules(root.__path__):
+        namespace = importlib.import_module(f"{root.__name__}.{module.name}")
+        found |= {
+            f"{module.name}.{name_}"
+            for name_, cls in inspect.getmembers(namespace, inspect.isclass)
+            if issubclass(cls, TLRequest) and cls.__module__ == namespace.__name__
+        }
+    return found
+
+
+def test_policy_names_exist_in_the_installed_telethon_schema() -> None:
+    # A Telethon upgrade that renames a request must fail here, not silently refuse a read or allow a write.
+    named = rpc_policy.JOIN_REQUESTS | rpc_policy.WRITE_REQUESTS_NAMED_GET | rpc_policy.READ_REQUESTS_NOT_NAMED_GET
+    assert named - every_request_name() == set()
+
+
+class Sender:
+    def __init__(self) -> None:
+        self.sent: list[Any] = []
+
+    def send(self, request: Any, ordered: bool = False) -> asyncio.Future[Any]:
+        self.sent.append(request)
+        self.ordered = ordered
+        future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        future.set_result("ok")
+        return future
+
+
+async def test_client_checks_every_request_before_the_sender() -> None:
+    client = ReadOnlyTelegramClient(MemorySession(), 1, "hash")
+    assert isinstance(client, TelegramClient)
+    sender = Sender()
+
+    assert await client._call(sender, READS[0], ordered=True) == "ok"
+    assert sender.ordered is True  # Telethon's own arguments pass through unchanged
+    with pytest.raises(ReadOnlyViolationError):
+        await client._call(sender, WRITES[0])
+    with pytest.raises(ReadOnlyViolationError):
+        await client._call(sender, [READS[0], WRITES[0]])  # a batch is refused whole, before anything is sent
+    with join_scope():
+        assert await client._call(sender, JOIN_STEPS[0]) == "ok"
+
+    assert [rpc_policy.request_name(request) for request in sender.sent] == [
+        "messages.GetHistoryRequest",
+        "channels.JoinChannelRequest",
+    ]

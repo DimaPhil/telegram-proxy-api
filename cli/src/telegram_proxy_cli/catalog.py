@@ -3,12 +3,12 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from importlib.resources import files
-from typing import TypeAlias, cast
+from typing import cast
 
 from .errors import CliError
 
-Json: TypeAlias = str | int | float | bool | None | list["Json"] | dict[str, "Json"]
-JsonObject: TypeAlias = dict[str, Json]
+type Json = str | int | float | bool | list[Json] | dict[str, Json] | None
+type JsonObject = dict[str, Json]
 
 COMMANDS: dict[tuple[str, str], tuple[str, ...]] = {
     ("GET", "/healthz"): ("health",),
