@@ -20,6 +20,7 @@ COMMANDS: dict[tuple[str, str], tuple[str, ...]] = {
     ("POST", "/chats/{chat_id}/join"): ("chats", "join"),
     ("GET", "/updates/stream"): ("updates", "stream"),
     ("GET", "/chats/{chat_id}"): ("chats", "get"),
+    ("GET", "/chats/{chat_id}/topics"): ("chats", "topics"),
     ("GET", "/chats/{chat_id}/photo"): ("chats", "photo"),
     ("GET", "/users/{user_id}/common-chats"): ("users", "common-chats"),
     ("GET", "/chats/{chat_id}/messages"): ("messages", "list"),

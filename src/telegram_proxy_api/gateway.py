@@ -44,7 +44,12 @@ from telethon.tl.functions.account import UpdateNotifySettingsRequest
 from telethon.tl.functions.channels import GetChannelsRequest, GetFullChannelRequest, JoinChannelRequest
 from telethon.tl.functions.contacts import GetContactsRequest
 from telethon.tl.functions.folders import EditPeerFoldersRequest
-from telethon.tl.functions.messages import GetCommonChatsRequest, GetFullChatRequest, GetPeerDialogsRequest
+from telethon.tl.functions.messages import (
+    GetCommonChatsRequest,
+    GetForumTopicsRequest,
+    GetFullChatRequest,
+    GetPeerDialogsRequest,
+)
 from telethon.tl.functions.users import GetFullUserRequest, GetUsersRequest
 
 from .bot_client import BotApiClient, BotApiError, BotFileStream
@@ -71,6 +76,7 @@ from .models import (
     ChatLatest,
     ChatSummary,
     ContactSummary,
+    ForumTopic,
     HealthStatus,
     MediaItem,
     MessageContext,
@@ -310,6 +316,7 @@ class TelethonGateway:
         self._unresolvable = ExpiringKeys(settings.telegram_resolve_negative_ttl, _UNRESOLVABLE_CACHE_LIMIT)
         self._entity_cache: dict[str, Any] = {}
         self._self_peer: Any | None = None
+        self._topic_cache: dict[str, tuple[float, list[ForumTopic]]] = {}
         self._dialogs_cache: tuple[float, int, list[Any]] | None = None
         self._join_lock = asyncio.Lock()
         self._join_budget = SlidingWindowBudget(settings.telegram_join_limit, settings.telegram_join_window)
@@ -492,6 +499,57 @@ class TelethonGateway:
         entity = await self._full_entity(await self._resolve_entity(chat_ref))
         about, participant_count = await self._chat_extras(entity)
         return serialize_chat_detail(entity, about=about, participant_count=participant_count)
+
+    async def list_topics(self, *, chat_ref: str, page: int, page_size: int) -> tuple[list[ForumTopic], ResponseMeta]:
+        self._validate_page_size(page_size)
+        self._validate_page(page)
+        # Page a single directory snapshot: topic activity changes the Telegram ordering.
+        now = time.monotonic()
+        self._topic_cache = {k: v for k, v in self._topic_cache.items() if now - v[0] < _DIALOGS_CACHE_TTL}
+        cached = self._topic_cache.get(chat_ref)
+        if cached is None:
+            peer = await self._resolve_entity(chat_ref)
+            if not getattr(await self._full_entity(peer), "forum", False):
+                raise BadRequestError("chat_id must reference a forum")
+            directory = await self._topic_directory(peer)
+            self._topic_cache[chat_ref] = (time.monotonic(), directory)
+        else:
+            directory = cached[1]
+        end = page * page_size
+        return directory[end - page_size : end], ResponseMeta(page=page, page_size=page_size, total=len(directory))
+
+    async def _topic_directory(self, peer: Any) -> list[ForumTopic]:
+        topics: dict[int, ForumTopic] = {}
+        offset_date = None
+        offset_id = offset_topic = 0
+        while True:
+            result = await self._call(
+                self.client(GetForumTopicsRequest(peer, offset_date, offset_id, offset_topic, limit=100))
+            )
+            # Telegram may return fewer topics than requested, including deleted placeholders.
+            batch = [topic for topic in result.topics if not isinstance(topic, types.ForumTopicDeleted)]
+            previous = len(topics)
+            for topic in batch:
+                topics[topic.id] = ForumTopic(
+                    id=str(topic.id),
+                    title=topic.title,
+                    icon_color=topic.icon_color,
+                    closed=bool(topic.closed),
+                    hidden=bool(topic.hidden),
+                )
+            if len(topics) >= result.count:
+                return list(topics.values())
+            if len(topics) == previous:
+                raise TelegramProxyError("Incomplete topic list", "Telegram stopped advancing the topic cursor.", 502)
+            last = batch[-1]
+            offset_id, offset_topic = last.top_message, last.id
+            offset_date = (
+                last.date
+                if result.order_by_create_date
+                else next(
+                    (getattr(message, "date", None) for message in result.messages if message.id == offset_id), None
+                )
+            )
 
     async def _chat_extras(self, entity: Any) -> tuple[str | None, int | None]:
         """About text and member count live on the full chat/user objects, one extra request."""
@@ -1740,6 +1798,10 @@ class TelegramGateway:
 
     async def list_chats(self, *, page: int, page_size: int) -> GatewayResult[list[ChatSummary]]:
         data, meta = await self._telethon().list_chats(page=page, page_size=page_size)
+        return self._result(data, meta=meta)
+
+    async def list_topics(self, *, chat_ref: str, page: int, page_size: int) -> GatewayResult[list[ForumTopic]]:
+        data, meta = await self._telethon().list_topics(chat_ref=chat_ref, page=page, page_size=page_size)
         return self._result(data, meta=meta)
 
     async def list_common_chats(self, *, user_ref: str, page: int, page_size: int) -> GatewayResult[list[ChatSummary]]:

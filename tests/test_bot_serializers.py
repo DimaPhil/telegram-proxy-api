@@ -31,11 +31,13 @@ def test_chat_mapping_preserves_existing_defaults_and_large_ids() -> None:
             "id": -1001234567890,
             "type": "supergroup",
             "title": "Group",
+            "is_forum": True,
             "description": "About",
         }
     )
     assert chat.id == "-1001234567890"
     assert chat.title == "Group"
+    assert chat.forum
     assert chat.about == "About"
     assert chat.participant_count is None
     # Dialog state is unknown from getChat, so it is null rather than invented.

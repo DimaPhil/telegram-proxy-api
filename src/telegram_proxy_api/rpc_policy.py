@@ -40,6 +40,7 @@ READ_REQUESTS = frozenset(
         "messages.GetChatsRequest",
         "messages.GetFullChatRequest",
         "messages.GetCommonChatsRequest",
+        "messages.GetForumTopicsRequest",  # List forum topics without marking messages as read.
         "messages.CheckChatInviteRequest",  # previews an invite link's chat; does not join
         "contacts.GetContactsRequest",
         "contacts.ResolveUsernameRequest",  # budgeted lookup in _resolve_remote_name

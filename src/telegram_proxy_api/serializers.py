@@ -247,6 +247,7 @@ def serialize_chat_detail(entity: Any, *, about: str | None = None, participant_
         title=display_name(entity) or "Unknown",
         username=getattr(entity, "username", None),
         type=infer_peer_type(entity),
+        forum=bool(getattr(entity, "forum", False)),
         participant_count=participant_count
         if participant_count is not None
         else getattr(entity, "participants_count", None),

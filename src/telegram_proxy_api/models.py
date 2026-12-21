@@ -71,8 +71,17 @@ class ChatDetail(ChatSummary):
     # Entity metadata only; dialog state is unknown here, so these are null instead of invented.
     unread_count: int | None = None  # type: ignore[assignment]
     archived: bool | None = None  # type: ignore[assignment]
+    forum: bool = False
     participant_count: int | None = None
     about: str | None = None
+
+
+class ForumTopic(BaseModel):
+    id: str
+    title: str
+    icon_color: int
+    closed: bool
+    hidden: bool
 
 
 class ContactSummary(BaseModel):

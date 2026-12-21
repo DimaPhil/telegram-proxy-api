@@ -121,6 +121,7 @@ Chat ids in every response are marked ids (`-100…` for channels and supergroup
 - `GET /chats/latest?chat_ids=-100…,-100…`
 - `POST /chats/{chat_id}/join`
 - `GET /chats/{chat_id}`
+- `GET /chats/{chat_id}/topics?page=1&page_size=25` (`tg chats topics --chat-id=-100…`)
 - `GET /chats/{chat_id}/photo`
 - `GET /users/{user_id}/common-chats`
 - `GET /chats/{chat_id}/messages`
@@ -155,7 +156,8 @@ Chat ids are the marked ids `/resolve` returns (`-100…` for channels and super
 - `include_album=true` collects sibling messages that share the same Telegram `grouped_id`.
 - `GET /.../media/{media_id}` streams a single file with binary headers. The first chunk is fetched before headers are sent, so flood waits and connection failures are proper 429/503 responses.
 - `GET /.../media/bundle` returns an uncompressed ZIP archive containing every file plus `manifest.json`, whose entries add `archive_name`. File names are reduced to safe base names. The archive is spooled to disk before sending; bundles whose archive (media plus manifest and ZIP headers) exceeds `TELEGRAM_BUNDLE_MAX_BYTES` return 413.
-- `GET /chats/{chat_id}` returns entity metadata with `about` and the member count; dialog state (`unread_count`, `archived`, `last_message_at`) is null there, use `chats` for it.
+- `GET /chats/{chat_id}` returns `forum` (boolean), `about` and the member count. Use `tg chats list` for `unread_count`, `archived` and `last_message_at`, which are null in chat details.
+- For `forum=true`, `tg chats topics` lists topics through Telethon. Topic IDs are strings unique within each chat. Pages share a 30-second snapshot.
 - `GET /chats/{chat_id}/photo` returns the chat's small profile photo (normally `image/jpeg`) with the same binary headers, or 404 when the chat has no photo. It always uses Telethon.
 
 ## Development

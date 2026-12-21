@@ -22,6 +22,7 @@ USER = types.InputUser(3, 4)
 # Requests the gateway and Telethon's read helpers send: history, search, dialogs, entities, downloads, updates.
 READS = [
     functions.messages.GetHistoryRequest(PEER, 0, None, 0, 10, 0, 0, 0),
+    functions.messages.GetForumTopicsRequest(PEER, None, 0, 0, 10),
     functions.messages.SearchRequest(PEER, "q", types.InputMessagesFilterEmpty(), None, None, 0, 0, 0, 10, 0, 0, 0),
     functions.messages.SearchGlobalRequest("q", types.InputMessagesFilterEmpty(), None, None, 0, PEER, 0, 10),
     functions.messages.GetDialogsRequest(None, 0, types.InputPeerEmpty(), 100, 0),

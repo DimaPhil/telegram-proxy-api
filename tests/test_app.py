@@ -18,6 +18,7 @@ from telegram_proxy_api.models import (
     ChatLatest,
     ChatSummary,
     ContactSummary,
+    ForumTopic,
     HealthStatus,
     MediaItem,
     MessageContext,
@@ -99,6 +100,12 @@ class FakeTelethon:
         if chat_id == "nophoto":
             raise ResourceNotFoundError(f"Chat {chat_id} has no profile photo.")
         return ChatPhoto(file_name=f"chat-{chat_id}-photo.jpg", content_type="image/jpeg", content=b"abc")
+
+    async def list_topics(self, *, chat_ref: str, page: int, page_size: int):
+        self.calls["list_topics"] = chat_ref
+        return [ForumTopic(id="1", title="General", icon_color=42, closed=True, hidden=False)], ResponseMeta(
+            page=page, page_size=page_size, total=3
+        )
 
     async def list_common_chats(self, *, user_ref: str, page: int, page_size: int):
         self.calls["list_common_chats"] = {"user_ref": user_ref}
@@ -387,6 +394,19 @@ def test_message_filters_reject_inverted_range_and_non_positive_cursor():
     assert inverted.status_code == 400
     assert inverted.json()["detail"] == "since must be earlier than until"
     assert cursor.status_code == 422
+
+
+def test_topics_endpoint():
+    gateway = FakeGateway()
+    with create_test_client(gateway=gateway) as client:
+        assert client.get("/chats/100").json()["data"]["forum"] is False
+        response = client.get("/chats/100/topics?page=2&page_size=1")
+    assert gateway.telethon.calls["list_topics"] == "100"
+    assert response.json()["data"] == [
+        {"id": "1", "title": "General", "icon_color": 42, "closed": True, "hidden": False}
+    ]
+    meta = response.json()["meta"]
+    assert (meta["page"], meta["page_size"], meta["total"], meta["provider"]) == (2, 1, 3, "telethon")
 
 
 def test_common_chats_endpoint():

@@ -28,6 +28,7 @@ class _Peer(_Payload):
 
 
 class _Chat(_Peer):
+    is_forum: bool = False
     type: Literal["private", "group", "supergroup", "channel"]
     description: str | None = None
     bio: str | None = None
@@ -140,6 +141,7 @@ def serialize_bot_chat(raw: dict[str, Any]) -> ChatDetail:
             title=_name(chat),
             username=chat.username,
             type=_CHAT_TYPES.get(chat.type, chat.type),
+            forum=chat.is_forum,
             about=chat.description or chat.bio,
             telegram_raw=_public_raw(raw),
         )

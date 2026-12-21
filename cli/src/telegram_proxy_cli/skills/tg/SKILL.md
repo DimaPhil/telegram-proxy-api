@@ -20,6 +20,7 @@ tg me
 tg chats list --page 1 --page-size 25
 tg resolve --value @channelname
 tg chats get --chat-id=-1001234567890
+tg chats topics --chat-id=-1001234567890 --page 1 --page-size 20
 tg chats photo --chat-id=-1001234567890 --output ./avatar.jpg
 tg messages list --chat-id 123456 --page 1 --page-size 25
 tg messages get --chat-id 123456 --message-id 42

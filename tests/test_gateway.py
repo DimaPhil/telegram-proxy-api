@@ -25,6 +25,7 @@ from telegram_proxy_api.errors import (
     TelegramAccountFrozenError,
     TelegramConnectionError,
     TelegramFloodWaitError,
+    TelegramProxyError,
 )
 from telegram_proxy_api.gateway import MessageFilter
 from telegram_proxy_api.gateway import TelethonGateway as TelegramGateway
@@ -305,9 +306,11 @@ async def test_get_chat_of_session_cached_supergroup_reports_title_and_supergrou
         megagroup=True,
         access_hash=9,
         participants_count=42,
+        forum=True,
     )
 
     chat = await gateway.get_chat("-1001625820829")
+    assert chat.forum
 
     assert (chat.id, chat.title, chat.type, chat.participant_count) == ("-1001625820829", "Builders", "supergroup", 42)
 
@@ -1298,3 +1301,72 @@ async def test_reconnect_fully_disconnects_and_rechecks_the_session(gateway, fak
         await gateway.reconnect()
     assert events == ["disconnect", "connect", "GetUsersRequest"]
     assert gateway.auth_failed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("by_creation", [True, False])
+async def test_topics_follow_short_batches_and_use_telegram_sort_order(gateway, fake_client, monkeypatch, by_creation):
+    entity = make_chat(200, title="Engineering")
+    entity.forum = True
+    fake_client.input_entities.append((200, entity))
+    created = datetime(2024, 1, 1, tzinfo=UTC)
+    latest = created + timedelta(days=2)
+    offsets = []
+
+    async def fetch(self, request):
+        offsets.append((request.offset_date, request.offset_id, request.offset_topic, request.limit))
+        topic_id = len(offsets)
+        topic = SimpleNamespace(
+            id=topic_id,
+            title=f"Topic {topic_id}",
+            icon_color=42,
+            closed=True,
+            hidden=None,
+            top_message=100 + topic_id,
+            date=created,
+        )
+        return SimpleNamespace(
+            topics=[types.ForumTopicDeleted(30), topic],
+            count=3,
+            order_by_create_date=by_creation,
+            messages=[SimpleNamespace(id=topic.top_message, date=latest)],
+        )
+
+    monkeypatch.setattr(FakeClient, "__call__", fetch)
+    topics, meta = await gateway.list_topics(chat_ref="200", page=2, page_size=2)
+    assert [topic.model_dump() for topic in topics] == [
+        {"id": "3", "title": "Topic 3", "icon_color": 42, "closed": True, "hidden": False}
+    ]
+    assert meta.total == 3
+    date = created if by_creation else latest
+    first, _ = await gateway.list_topics(chat_ref="200", page=1, page_size=2)
+    assert [topic.id for topic in first] == ["1", "2"]
+    assert offsets == [(None, 0, 0, 100), (date, 101, 1, 100), (date, 102, 2, 100)]
+
+
+@pytest.mark.asyncio
+async def test_topics_reject_non_forums(gateway, fake_client):
+    fake_client.input_entities.append((200, make_chat(200, title="Engineering")))
+    with pytest.raises(BadRequestError, match="forum"):
+        await gateway.list_topics(chat_ref="200", page=1, page_size=25)
+
+
+@pytest.mark.asyncio
+async def test_topics_stop_on_repeated_batch_with_missing_top_message(gateway, fake_client, monkeypatch):
+    entity = make_chat(200, title="Engineering")
+    entity.forum = True
+    fake_client.input_entities.append((200, entity))
+    topic = SimpleNamespace(id=1, title="General", icon_color=42, closed=None, hidden=True, top_message=8)
+    offsets = []
+
+    async def fetch(self, request):
+        offsets.append(request.offset_topic)
+        assert len(offsets) <= 2
+        return SimpleNamespace(
+            topics=[topic], count=2, order_by_create_date=False, messages=[types.MessageEmpty(8, peer_id=None)]
+        )
+
+    monkeypatch.setattr(FakeClient, "__call__", fetch)
+    with pytest.raises(TelegramProxyError, match="Incomplete topic list"):
+        await gateway.list_topics(chat_ref="200", page=1, page_size=25)
+    assert offsets == [0, 1]

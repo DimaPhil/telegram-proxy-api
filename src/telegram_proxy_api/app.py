@@ -24,6 +24,7 @@ from .models import (
     ChatLatest,
     ChatSummary,
     ContactSummary,
+    ForumTopic,
     HealthStatus,
     MediaItem,
     MessageContext,
@@ -242,6 +243,15 @@ def create_app(
         gateway: TelegramGateway = Depends(get_gateway),
     ) -> ApiResponse[ChatDetail]:
         return api_response(await gateway.get_chat(chat_id))
+
+    @app.get("/chats/{chat_id}/topics", operation_id="chats_topics", response_model=ApiResponse[list[ForumTopic]])
+    async def get_topics(
+        chat_id: str,
+        page: int = 1,
+        page_size: int = 25,
+        gateway: TelegramGateway = Depends(get_gateway),
+    ) -> ApiResponse[list[ForumTopic]]:
+        return api_response(await gateway.list_topics(chat_ref=chat_id, page=page, page_size=page_size))
 
     @app.get(
         "/chats/{chat_id}/photo",
