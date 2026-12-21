@@ -1370,3 +1370,22 @@ async def test_topics_stop_on_repeated_batch_with_missing_top_message(gateway, f
     with pytest.raises(TelegramProxyError, match="Incomplete topic list"):
         await gateway.list_topics(chat_ref="200", page=1, page_size=25)
     assert offsets == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_topics_exhausted_cursor_with_deleted_count(gateway, fake_client, monkeypatch):
+    entity = make_chat(200, title="Engineering")
+    entity.forum = True
+    fake_client.input_entities.append((200, entity))
+    topic = SimpleNamespace(id=1, title="General", icon_color=42, closed=None, hidden=False, top_message=8)
+    calls = []
+
+    async def fetch(self, request):
+        calls.append(request.offset_topic)
+        batch = [topic, types.ForumTopicDeleted(10)] if request.offset_topic == 0 else []
+        return SimpleNamespace(topics=batch, count=2, order_by_create_date=False, messages=[])
+
+    monkeypatch.setattr(FakeClient, "__call__", fetch)
+    results = await asyncio.gather(*(gateway.list_topics(chat_ref="200", page=1, page_size=20) for _ in range(2)))
+    assert calls == [0, 1]
+    assert all(meta.total == 1 and data[0].title == "General" for data, meta in results)

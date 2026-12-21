@@ -316,6 +316,7 @@ class TelethonGateway:
         self._unresolvable = ExpiringKeys(settings.telegram_resolve_negative_ttl, _UNRESOLVABLE_CACHE_LIMIT)
         self._entity_cache: dict[str, Any] = {}
         self._self_peer: Any | None = None
+        self._topic_lock = asyncio.Lock()
         self._topic_cache: dict[str, tuple[float, list[ForumTopic]]] = {}
         self._dialogs_cache: tuple[float, int, list[Any]] | None = None
         self._join_lock = asyncio.Lock()
@@ -425,6 +426,7 @@ class TelethonGateway:
                 self._started = False
                 self._self_peer = None
                 self._dialogs_cache = None
+                self._topic_cache.clear()
 
     def is_connected(self) -> bool:
         if self._client is None:
@@ -496,7 +498,7 @@ class TelethonGateway:
         return dialogs
 
     async def get_chat(self, chat_ref: str) -> ChatDetail:
-        entity = await self._full_entity(await self._resolve_entity(chat_ref))
+        entity = await self._chat_entity(await self._resolve_entity(chat_ref))
         about, participant_count = await self._chat_extras(entity)
         return serialize_chat_detail(entity, about=about, participant_count=participant_count)
 
@@ -504,25 +506,33 @@ class TelethonGateway:
         self._validate_page_size(page_size)
         self._validate_page(page)
         # Page a single directory snapshot: topic activity changes the Telegram ordering.
-        now = time.monotonic()
-        self._topic_cache = {k: v for k, v in self._topic_cache.items() if now - v[0] < _DIALOGS_CACHE_TTL}
-        cached = self._topic_cache.get(chat_ref)
-        if cached is None:
-            peer = await self._resolve_entity(chat_ref)
-            if not getattr(await self._full_entity(peer), "forum", False):
-                raise BadRequestError("chat_id must reference a forum")
-            directory = await self._topic_directory(peer)
-            self._topic_cache[chat_ref] = (time.monotonic(), directory)
-        else:
-            directory = cached[1]
+        peer = await self._resolve_entity(chat_ref)
+        key = self._entity_key(chat_ref, peer)
+        async with self._topic_lock:
+            now = time.monotonic()
+            self._topic_cache = {k: v for k, v in self._topic_cache.items() if now - v[0] < _DIALOGS_CACHE_TTL}
+            cached = self._topic_cache.get(key)
+            if cached is None:
+                if not getattr(await self._chat_entity(peer), "forum", False):
+                    raise BadRequestError("chat_id must reference a forum")
+                directory = await self._topic_directory(peer)
+                self._topic_cache[key] = (time.monotonic(), directory)
+            else:
+                directory = cached[1]
         end = page * page_size
         return directory[end - page_size : end], ResponseMeta(page=page, page_size=page_size, total=len(directory))
+
+    async def _chat_entity(self, peer: Any) -> Any:
+        # A name lookup can cache a Channel indefinitely, but its forum flag can change.
+        if isinstance(peer, types.Channel) and peer.megagroup and peer.access_hash is not None:
+            peer = utils.get_input_peer(peer)
+        return await self._full_entity(peer)
 
     async def _topic_directory(self, peer: Any) -> list[ForumTopic]:
         topics: dict[int, ForumTopic] = {}
         offset_date = None
         offset_id = offset_topic = 0
-        while True:
+        for _ in range(100):
             result = await self._call(
                 self.client(GetForumTopicsRequest(peer, offset_date, offset_id, offset_topic, limit=100))
             )
@@ -537,7 +547,8 @@ class TelethonGateway:
                     closed=bool(topic.closed),
                     hidden=bool(topic.hidden),
                 )
-            if len(topics) >= result.count:
+            # An exhausted cursor is authoritative even if count still includes deleted topics.
+            if not result.topics or len(topics) >= result.count:
                 return list(topics.values())
             if len(topics) == previous:
                 raise TelegramProxyError("Incomplete topic list", "Telegram stopped advancing the topic cursor.", 502)
@@ -550,6 +561,8 @@ class TelethonGateway:
                     (getattr(message, "date", None) for message in result.messages if message.id == offset_id), None
                 )
             )
+
+        raise TelegramProxyError("Incomplete topic list", "Topic scan limit reached.", 502)
 
     async def _chat_extras(self, entity: Any) -> tuple[str | None, int | None]:
         """About text and member count live on the full chat/user objects, one extra request."""

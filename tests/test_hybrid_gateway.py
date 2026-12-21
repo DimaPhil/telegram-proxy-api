@@ -92,6 +92,7 @@ def telethon():
     provider.resolve = AsyncMock(return_value=ResolveResult(input="200", peer=PeerRef(id="200")))
     provider.list_contacts = AsyncMock(return_value=([], ResponseMeta(page=2)))
     provider.list_chats = AsyncMock(return_value=([], ResponseMeta(page=2)))
+    provider.list_topics = AsyncMock(return_value=([], ResponseMeta(page=2)))
     provider.list_messages = AsyncMock(return_value=([], ResponseMeta(page=2)))
     provider.search_messages = AsyncMock(return_value=([], ResponseMeta(page=2)))
     provider.get_message_media = AsyncMock(return_value=([], ResponseMeta(include_album=True)))
@@ -134,6 +135,7 @@ async def test_unsupported_capabilities_never_call_bot(hybrid):
         await gateway.get_me(),
         await gateway.list_contacts(page=2, page_size=1),
         await gateway.list_chats(page=2, page_size=1),
+        await gateway.list_topics(chat_ref="200", page=2, page_size=1),
         await gateway.list_messages(chat_ref="200", page=2, page_size=1),
         await gateway.search_messages(query="find", chat_ref=None, page=2, page_size=1),
         await gateway.get_message_context(chat_ref="200", message_id=10, context_size=3),
