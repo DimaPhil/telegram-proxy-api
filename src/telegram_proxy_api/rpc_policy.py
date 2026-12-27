@@ -21,7 +21,9 @@ from contextvars import ContextVar
 from typing import Any
 
 from telethon import TelegramClient, utils
+from telethon.tl.functions.upload import GetFileRequest
 from telethon.tl.tlobject import TLRequest
+from telethon.tl.types import InputDocumentFileLocation, InputPhotoFileLocation
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +73,11 @@ READ_REQUESTS = frozenset(
 
 # The task inside `join_scope()`; a child task inherits the variable but is not this task, so it stays read-only.
 _join_task: ContextVar[asyncio.Task[Any] | None] = ContextVar("telegram_proxy_join_task", default=None)
+
+# Telegram interrupts long downloads with waits of 6 to 12 seconds. An aborted download restarts from its first byte,
+# so message files wait these out inside Telethon; every other request keeps `telegram_flood_sleep_threshold`.
+DOWNLOAD_FLOOD_SLEEP_SECONDS = 30
+_message_file_call: ContextVar[bool] = ContextVar("telegram_proxy_message_file_call", default=False)
 
 
 class ReadOnlyViolationError(RuntimeError):
@@ -127,10 +134,35 @@ def join_scope() -> Iterator[None]:
         _join_task.reset(token)
 
 
+def is_message_file(request: Any) -> bool:
+    """A chunk of a message's file. Chat photos are excluded: they hold a pacer slot other requests need."""
+    return isinstance(request, GetFileRequest) and isinstance(
+        request.location, (InputDocumentFileLocation, InputPhotoFileLocation)
+    )
+
+
 class ReadOnlyTelegramClient(TelegramClient):  # type: ignore[misc]
-    """TelegramClient that checks every request against the read-only contract before sending it."""
+    """TelegramClient that checks every request against the read-only contract before sending it.
+
+    Message downloads also wait out longer floods; see `DOWNLOAD_FLOOD_SLEEP_SECONDS`.
+    """
+
+    @property
+    def flood_sleep_threshold(self) -> int:
+        # Telethon reads this property when a flood answer arrives; `_call`'s argument of the same name only covers
+        # waits it already remembers. The variable is per task, so concurrent requests keep the configured value.
+        configured: int = self._flood_sleep_threshold
+        return max(DOWNLOAD_FLOOD_SLEEP_SECONDS, configured) if _message_file_call.get() else configured
+
+    @flood_sleep_threshold.setter
+    def flood_sleep_threshold(self, value: int | None) -> None:
+        TelegramClient.flood_sleep_threshold.fset(self, value)
 
     async def _call(self, sender: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
         for item in request if utils.is_list_like(request) else [request]:
             check_request(item)
-        return await super()._call(sender, request, *args, **kwargs)
+        token = _message_file_call.set(is_message_file(request))
+        try:
+            return await super()._call(sender, request, *args, **kwargs)
+        finally:
+            _message_file_call.reset(token)

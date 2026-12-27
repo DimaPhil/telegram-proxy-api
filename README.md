@@ -154,7 +154,7 @@ Chat ids are the marked ids `/resolve` returns (`-100…` for channels and super
 
 - `GET /.../media` returns a manifest of downloadable media items. Link previews without a file, locations, polls, contacts and similar media have nothing to download and are not listed (`has_media` is false).
 - `include_album=true` collects sibling messages that share the same Telegram `grouped_id`.
-- `GET /.../media/{media_id}` streams a single file with binary headers. The first chunk is fetched before headers are sent, so flood waits and connection failures are proper 429/503 responses.
+- `GET /.../media/{media_id}` streams a single file with binary headers. The first chunk is fetched before headers are sent, so flood waits and connection failures are proper 429/503 responses. Message downloads, including bundles, wait out Telegram flood waits of up to 30 seconds, because an aborted download restarts from the beginning; longer waits still fail it. Other requests keep `TELEGRAM_FLOOD_SLEEP_THRESHOLD`.
 - `GET /.../media/bundle` returns an uncompressed ZIP archive containing every file plus `manifest.json`, whose entries add `archive_name`. File names are reduced to safe base names. The archive is spooled to disk before sending; bundles whose archive (media plus manifest and ZIP headers) exceeds `TELEGRAM_BUNDLE_MAX_BYTES` return 413.
 - `GET /chats/{chat_id}` returns `forum` (boolean), `about` and the member count. Use `tg chats list` for `unread_count`, `archived` and `last_message_at`, which are null in chat details.
 - For `forum=true`, `tg chats topics` lists topics through Telethon. Topic IDs are strings unique within each chat. Pages share a 30-second snapshot.

@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from telethon import TelegramClient, functions, types
+from telethon.errors import FloodWaitError
 from telethon.sessions import MemorySession
 from telethon.tl.tlobject import TLRequest
 
@@ -189,3 +190,98 @@ async def test_client_checks_every_request_before_the_sender() -> None:
         "messages.GetHistoryRequest",
         "channels.JoinChannelRequest",
     ]
+
+
+def file_request(location: Any) -> TLRequest:
+    return functions.upload.GetFileRequest(location, 0, 1024)
+
+
+DOCUMENT = types.InputDocumentFileLocation(1, 2, b"", "")
+PHOTO = types.InputPhotoFileLocation(1, 2, b"", "x")
+CHAT_PHOTO = types.InputPeerPhotoFileLocation(PEER, 1)
+
+
+class FloodingSender(Sender):
+    """Answers the first request with a flood wait and every later one normally."""
+
+    def __init__(self, seconds: int) -> None:
+        super().__init__()
+        self.seconds = seconds
+
+    def send(self, request: Any, ordered: bool = False) -> asyncio.Future[Any]:
+        future = super().send(request, ordered)
+        if len(self.sent) > 1:
+            return future
+        flooded: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        flooded.set_exception(FloodWaitError(request=request, capture=self.seconds))
+        return flooded
+
+
+@pytest.fixture
+def sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    slept: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    monkeypatch.setattr("telethon.client.users.asyncio.sleep", sleep)
+    return slept
+
+
+@pytest.mark.parametrize("location", [DOCUMENT, PHOTO], ids=["document", "photo"])
+async def test_message_downloads_wait_out_short_floods(location: Any, sleeps: list[float]) -> None:
+    client = ReadOnlyTelegramClient(MemorySession(), 1, "hash", flood_sleep_threshold=5)
+    sender = FloodingSender(30)
+
+    assert await client._call(sender, file_request(location)) == "ok"
+    assert sleeps == [30]
+    assert len(sender.sent) == 2
+
+
+@pytest.mark.parametrize(
+    ("request_", "seconds"),
+    [(file_request(DOCUMENT), 31), (file_request(CHAT_PHOTO), 6), (READS[0], 6)],
+    ids=["long download flood", "chat photo", "history"],
+)
+async def test_other_floods_still_surface_at_once(request_: TLRequest, seconds: int, sleeps: list[float]) -> None:
+    client = ReadOnlyTelegramClient(MemorySession(), 1, "hash", flood_sleep_threshold=5)
+    sender = FloodingSender(seconds)
+
+    with pytest.raises(FloodWaitError):
+        await client._call(sender, request_)
+    assert sleeps == []
+    assert len(sender.sent) == 1
+
+
+async def test_downloads_keep_a_higher_configured_threshold(sleeps: list[float]) -> None:
+    client = ReadOnlyTelegramClient(MemorySession(), 1, "hash", flood_sleep_threshold=60)
+
+    assert await client._call(FloodingSender(45), file_request(DOCUMENT)) == "ok"
+    assert sleeps == [45]
+
+
+async def test_a_waiting_download_does_not_extend_other_requests(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = ReadOnlyTelegramClient(MemorySession(), 1, "hash", flood_sleep_threshold=5)
+    waiting = asyncio.Event()
+    release = asyncio.Event()
+
+    async def sleep(_seconds: float) -> None:
+        waiting.set()
+        await release.wait()
+
+    monkeypatch.setattr("telethon.client.users.asyncio.sleep", sleep)
+    download = asyncio.create_task(client._call(FloodingSender(8), file_request(DOCUMENT)))
+    await waiting.wait()
+
+    assert client.flood_sleep_threshold == 5
+    with pytest.raises(FloodWaitError):
+        await client._call(FloodingSender(8), READS[0])
+    with pytest.raises(FloodWaitError):  # the remembered file flood must not make a chat photo wait either
+        await client._call(Sender(), file_request(CHAT_PHOTO))
+    second = asyncio.create_task(client._call(Sender(), file_request(PHOTO)))  # a parallel download waits as well
+    await asyncio.wait([second], timeout=0.05)
+    assert not second.done()
+
+    release.set()
+    assert [await download, await second] == ["ok", "ok"]
+    assert client.flood_sleep_threshold == 5
